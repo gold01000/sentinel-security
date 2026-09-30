@@ -17,6 +17,22 @@ python3 run.py
 로컬 접속만 허용하려면 `python3 run.py --host 127.0.0.1`로 실행합니다.
 DNS 이름으로 접속할 때는 Host 검증을 위해 이름을 명시합니다.
 
+### systemd 서비스
+
+로그아웃과 터미널 종료 후에도 실행하고 부팅 시 자동 시작하려면 다음 설치 스크립트를 실행합니다.
+
+```bash
+chmod +x scripts/install_systemd_service.sh
+./scripts/install_systemd_service.sh
+```
+
+상태와 로그는 다음 명령으로 확인합니다.
+
+```bash
+sudo systemctl status sentinel-security
+sudo journalctl -u sentinel-security -f
+```
+
 ```bash
 python3 run.py --allowed-host security.example.internal
 ```

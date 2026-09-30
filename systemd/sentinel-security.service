@@ -1,0 +1,23 @@
+[Unit]
+Description=Sentinel Local Application Security Workbench
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=gold0100
+Group=gold0100
+WorkingDirectory=/home/gold0100/mogef_llm/security
+ExecStart=/usr/bin/python3 /home/gold0100/mogef_llm/security/run.py --port 8787
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
