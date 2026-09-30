@@ -1,0 +1,72 @@
+rules:
+  - id: python.sql-string-interpolation
+    languages: [python]
+    severity: ERROR
+    message: SQL 실행에 문자열 보간이 사용됩니다. 입력 흐름과 파라미터 바인딩을 확인하세요.
+    pattern-either:
+      - pattern: $DB.execute(f"...")
+      - pattern: $DB.execute("..." % ...)
+      - pattern: $DB.execute("...".format(...))
+    metadata:
+      cwe: CWE-89
+      remediation: SQL 파라미터 바인딩을 사용하세요.
+  - id: python.subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: shell=True 명령 실행입니다. 외부 입력이 연결되는지 확인하세요.
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+    metadata:
+      cwe: CWE-78
+      remediation: shell=False와 인자 배열을 사용하세요.
+  - id: python.jwt-no-signature-verification
+    languages: [python]
+    severity: ERROR
+    message: JWT 서명 검증이 비활성화되어 있습니다.
+    pattern: |
+      jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+    metadata:
+      cwe: CWE-347
+      remediation: 서명·만료·발급자·대상과 허용 알고리즘을 검증하세요.
+  - id: python.insecure-tls
+    languages: [python]
+    severity: WARNING
+    message: TLS 인증서 검증이 비활성화되어 있습니다.
+    pattern: requests.$METHOD(..., verify=False, ...)
+    metadata:
+      cwe: CWE-295
+      remediation: 인증서 검증을 활성화하세요.
+  - id: javascript.eval
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 동적 코드 실행입니다. 외부 입력 도달 여부를 확인하세요.
+    pattern: eval(...)
+    metadata:
+      cwe: CWE-95
+      remediation: 동적 코드 실행을 제거하세요.
+  - id: javascript.html-injection
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: HTML 직접 삽입입니다. 외부 입력과 정화 처리를 확인하세요.
+    pattern: $EL.innerHTML = $VALUE
+    metadata:
+      cwe: CWE-79
+      remediation: textContent 또는 검증된 HTML 정화 라이브러리를 사용하세요.
+  - id: javascript.react-raw-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: React HTML 직접 삽입입니다. 정화 여부를 확인하세요.
+    pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ... />
+    metadata:
+      cwe: CWE-79
+      remediation: 외부 HTML에 적절한 정화 처리를 적용하세요.
+  - id: javascript.tls-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Node TLS 인증서 검증이 비활성화되어 있습니다.
+    pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+    metadata:
+      cwe: CWE-295
+      remediation: TLS 인증서 검증을 활성화하세요.

@@ -1,0 +1,3 @@
+# Vendored upstream playbook documentation uses example.test and placeholder tokens only.
+playbooks/testing-api-security-with-owasp-top-10/SKILL.md:curl-auth-user:60
+playbooks/testing-api-security-with-owasp-top-10/SKILL.md:curl-auth-user:100

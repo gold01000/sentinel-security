@@ -1,0 +1,3 @@
+# The app itself uses Python's standard library only.
+semgrep==1.177.0
+playwright==1.63.0

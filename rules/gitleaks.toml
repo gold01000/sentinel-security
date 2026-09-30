@@ -1,0 +1,8 @@
+title = "Local Security Workbench"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Workbench private runtime files"
+paths = ['''(^|/)\.security-data/(settings\.json|reports/|bin/|cache/)''', '''(^|/)\.venv/''', '''(^|/)node_modules/''']

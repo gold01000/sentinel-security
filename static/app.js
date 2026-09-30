@@ -1,0 +1,514 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const escapeHTML = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function inlineMarkdown(value) {
+  return escapeHTML(value)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+}
+
+function markdownToHTML(value) {
+  const lines = String(value ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const output = [];
+  const fence = String.fromCharCode(96).repeat(3);
+  let list = '', code = false, codeLines = [];
+  const closeList = () => { if (list) { output.push('</' + list + '>'); list = ''; } };
+  const cells = (line) => {
+    let text = line.trim();
+    if (text.startsWith('|')) text = text.slice(1);
+    if (text.endsWith('|')) text = text.slice(0,-1);
+    return text.split('|').map((cell) => cell.trim());
+  };
+  const tableDivider = (line) => {
+    const parts = cells(line);
+    return parts.length > 0 && parts.every((cell) => /^:?-{3,}:?$/.test(cell));
+  };
+  for (let index=0; index<lines.length; index++) {
+    const raw = lines[index];
+    if (raw.trim().startsWith(fence)) {
+      closeList();
+      if (code) { output.push('<pre><code>' + escapeHTML(codeLines.join('\n')) + '</code></pre>'); codeLines = []; }
+      code = !code;
+      continue;
+    }
+    if (code) { codeLines.push(raw); continue; }
+    if (raw.includes('|') && index + 1 < lines.length && tableDivider(lines[index + 1])) {
+      closeList();
+      const headings = cells(raw);
+      const dividers = cells(lines[index + 1]);
+      const aligns = dividers.map((cell) => cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : 'left');
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].includes('|') && lines[index].trim()) {
+        rows.push(cells(lines[index]));
+        index++;
+      }
+      index--;
+      const header = headings.map((cell,column) => '<th class="md-align-' + aligns[column] + '">' + inlineMarkdown(cell) + '</th>').join('');
+      const body = rows.map((row) => '<tr>' + headings.map((_,column) =>
+        '<td class="md-align-' + aligns[column] + '">' + inlineMarkdown(row[column] || '') + '</td>').join('') + '</tr>').join('');
+      output.push('<div class="md-table-wrap"><table class="md-table"><thead><tr>' + header + '</tr></thead><tbody>' + body + '</tbody></table></div>');
+      continue;
+    }
+    const heading = raw.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) { closeList(); const level = heading[1].length + 1; output.push('<h' + level + '>' + inlineMarkdown(heading[2]) + '</h' + level + '>'); continue; }
+    const unordered = raw.match(/^\s*[-*]\s+(.+)$/);
+    const ordered = raw.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (unordered || ordered) {
+      const kind = unordered ? 'ul' : 'ol';
+      if (list !== kind) { closeList(); list = kind; output.push('<' + kind + '>'); }
+      output.push('<li>' + inlineMarkdown((unordered || ordered)[1]) + '</li>');
+      continue;
+    }
+    closeList();
+    if (!raw.trim()) { output.push('<div class="md-space"></div>'); continue; }
+    output.push('<p>' + inlineMarkdown(raw) + '</p>');
+  }
+  closeList();
+  if (codeLines.length) output.push('<pre><code>' + escapeHTML(codeLines.join('\n')) + '</code></pre>');
+  return output.join('');
+}
+
+const ACTIVE = new Set(['queued', 'running', 'analyzing']);
+const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', settings:'설정'};
+const checkCoverage = {
+  'implementing-semgrep-for-custom-sast-rules': ['SQL 문자열 보간', 'shell=True 명령 실행', 'JWT 서명 검증 비활성화', 'TLS 인증서 검증 비활성화', 'eval 동적 코드 실행', 'HTML 직접 삽입', 'React raw HTML 삽입', 'Node TLS 검증 비활성화'],
+  'implementing-secret-scanning-with-gitleaks': ['API 키·토큰·비밀번호 패턴', '개인키와 인증서 비밀정보', '현재 소스 파일', '선택 시 Git 커밋 이력'],
+  'scanning-iac-and-images-with-trivy': ['패키지·라이브러리 취약점', 'IaC·배포 설정 오류', '소스 내 비밀정보', '수정 버전 제공 여부'],
+  'detecting-dependency-confusion': ['npm scope별 사설 registry 고정', 'PyPI extra-index-url 혼합', 'Maven 복수 repository 선언', 'manifest 구문 오류'],
+  'detecting-typosquatting-packages': ['npm·PyPI 의존성 이름', '내장 주요 패키지와 편집거리 비교', '한 글자 오타·유사 이름 후보', '수동 게시자·출처 확인 안내'],
+  'detecting-malicious-npm-packages': ['preinstall·install·postinstall·prepare', '외부 통신·환경변수·프로세스 실행 패턴', 'lock 파일 hasInstallScript', '패키지 설치·실행 없는 정적 검사'],
+  'integrating-dast-with-owasp-zap-in-pipeline': ['대상 페이지 Spider 탐색', '수집 응답 수동 분석', '보안 헤더·쿠키·콘텐츠 정책', '선택 시 능동 공격 검사'],
+  'testing-api-authentication-weaknesses': ['익명 요청과 사용자 A 인증 요청 비교', '인증 필수 경로의 HTTP 상태', 'JWT alg=none 여부', 'JWT 만료 exp 클레임'],
+  'testing-api-for-broken-object-level-authorization': ['사용자 B 소유 객체 정상 조회', '같은 객체에 대한 사용자 A 접근', 'A/B HTTP 상태 비교', 'A/B 응답 내용 비교'],
+  'detecting-broken-object-property-level-authorization': ['API JSON 응답 파싱', '허용 필드 목록과 실제 필드 비교', '중첩 객체·배열 필드', '비밀번호·토큰·개인정보성 필드'],
+  'exploiting-broken-function-level-authorization': ['관리자 전용 GET 경로', '일반 사용자 A의 접근 상태', '401·403 접근 거부 여부', '관리자 데이터 반환 가능성'],
+  'performing-security-headers-audit': ['Content-Security-Policy', 'X-Content-Type-Options', 'HSTS(HTTPS)', 'frame-ancestors 또는 X-Frame-Options', 'CSP unsafe-eval', '쿠키 HttpOnly·SameSite·Secure'],
+  'testing-cors-misconfiguration': ['지정 API에 외부 Origin GET 요청', 'Access-Control-Allow-Origin', 'Access-Control-Allow-Credentials', 'Origin 반사와 와일드카드 조합'],
+  'testing-for-sensitive-data-exposure': ['이메일 주소 형식', '국내 전화번호 형식', '주민·외국인등록번호 형식', 'Luhn 검증 카드번호', 'API 키·토큰·개인키 패턴', '웹 응답·동일 출처 JavaScript·지정 API 또는 소스 파일'],
+  'performing-web-application-penetration-test': ['기술 스택·제품 버전 응답 헤더', 'HTML 폼 방식과 제출 출처', 'HTTPS 페이지의 평문 리소스', 'POST 폼 CSRF 방어 후보', 'JavaScript 소스맵 노출', '민감한 개발 주석', '클라이언트 API 진입점'],
+  'testing-api-security-with-owasp-top-10': ['지정 API 익명·인증 GET 비교', 'rate limit 응답 헤더', '1 MB 이상 대용량 응답', '서버 오류 응답', '변경 요청·부하 테스트 제외'],
+  'auditing-mcp-servers-for-tool-poisoning': ['MCP 설정 JSON', '도구 설명 내 은폐 지시문', '원격 평문 연결', '고정 인증정보 후보', '패키지 버전 고정'],
+  'securing-agentic-ai-tool-invocation': ['도구 허용 목록', '인자 스키마 검증', '고위험 호출 사용자 승인', '도구 호출 감사 로그'],
+  'performing-web-application-vulnerability-triage': ['동일 스킬·규칙·위치의 중복 발견 제거', '심각도 기준 결과 정렬', '검사 실패·건너뛰기·부분 완료 상태 보존', '발견 항목을 검토 후보로 구분']
+};
+const statusLabels = {queued:'대기 중', running:'점검 중', analyzing:'LLM 분석 중', completed:'범위 내 완료', partial:'일부 미검사', failed:'실행 실패', skipped:'미검사', cancelled:'중지됨', interrupted:'서버 재시작으로 중단'};
+const severityLabels = {critical:'치명적', high:'높음', medium:'중간', low:'낮음', info:'정보'};
+const state = {view:'source', privacyTarget:'source', settings:{}, skills:[], tools:{}, jobs:[], currentJobs:{}, selected:{}, csrf:'', booted:false, uploading:false, severity:'all', search:'', folder:'', folderDestination:'source-path', pollTimer:null, fetching:false, resultView:'execution'};
+let toastTimer;
+
+function toast(message, error=false) {
+  $('toast').textContent = message;
+  $('toast').classList.remove('hidden');
+  $('toast').classList.toggle('error', error);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').classList.add('hidden'), error ? 7000 : 4000);
+}
+
+async function api(path, body) {
+  const options = {credentials:'same-origin', headers:{}};
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers = {'Content-Type':'application/json', 'X-CSRF-Token':state.csrf};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let data;
+  try { data = await response.json(); } catch { throw new Error('서버 응답을 읽지 못했습니다. 연결 상태를 확인하세요.'); }
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function eligibleSkills() {
+  return state.skills.filter((s) => s.category === state.view || state.view === 'privacy' && ['site','both'].includes(state.privacyTarget) && ['testing-api-for-broken-object-level-authorization','detecting-broken-object-property-level-authorization'].includes(s.id));
+}
+
+function selectionKey() { return state.view === 'privacy' ? `privacy-${state.privacyTarget}` : state.view; }
+function engineReady(engine) { return engine === 'builtin' || Boolean(state.tools[engine]); }
+
+function renderSkills() {
+  const skills = eligibleSkills();
+  const key = selectionKey();
+  if (!state.selected[key]) state.selected[key] = new Set(skills.map((s) => s.id));
+  $('skill-options').innerHTML = skills.map((s) => `<label class="skill-option"><input type="checkbox" data-skill="${escapeHTML(s.id)}" ${state.selected[key].has(s.id)?'checked':''}><span class="skill-text">${escapeHTML(s.name)}<small>${escapeHTML(s.description)}</small></span><span class="badge ${s.engine==='builtin'?'builtin':engineReady(s.engine)?'ready':'missing'}">${s.engine==='builtin'?'내장':engineReady(s.engine)?'연동 준비':'미설치'}</span></label>`).join('');
+  $('summary-skills').innerHTML = `${skills.length} <span>개</span>`;
+  $('summary-engines').innerHTML = `${skills.filter((s) => engineReady(s.engine)).length} <span>/ ${skills.length}</span>`;
+  $('engine-summary-note').textContent = skills.every((s) => engineReady(s.engine)) ? '내장·외부 엔진' : '일부 엔진 미설치';
+  $('active-scan-row').classList.toggle('hidden', state.view !== 'web');
+  $('git-history-row').classList.toggle('hidden', state.view !== 'source');
+  const canLLM = state.settings.llm_enabled && state.settings.model;
+  $('use-llm').disabled = !canLLM;
+  if (!canLLM) $('use-llm').checked = false;
+  $('llm-option-hint').textContent = canLLM ? `모델: ${state.settings.model}` : '설정에서 Open WebUI와 모델을 연결하세요.';
+  updateStartButton();
+}
+
+function setView(view) {
+  if (!labels[view]) return;
+  state.view = view;
+  state.severity = 'all'; state.search = '';
+  document.querySelectorAll('[data-view]').forEach((el) => {
+    el.classList.toggle('active', el.dataset.view === view);
+    if (el.getAttribute('role') === 'tab') el.setAttribute('aria-selected', String(el.dataset.view === view));
+  });
+  $('breadcrumb-title').textContent = labels[view];
+  $('scan-workspace').classList.toggle('hidden', view === 'settings');
+  $('settings-view').classList.toggle('hidden', view !== 'settings');
+  $('page-title').textContent = view === 'settings' ? '내 환경에 맞게 연결하세요.' : '앱의 보안을 한 단계 먼저.';
+  $('page-description').textContent = view === 'settings' ? 'Open WebUI, LLM 모델과 기본 점검 대상을 한곳에서 관리합니다.' : '코드부터 실행 중인 서비스까지, 근거를 바탕으로 보안 위험을 확인하세요.';
+  if (view === 'settings') { fillSettings(); renderEngines(); return; }
+  $('scan-panel').setAttribute('aria-labelledby', `tab-${view}`);
+  $('privacy-selector').classList.toggle('hidden', view !== 'privacy');
+  const combined = view === 'privacy' && state.privacyTarget === 'both';
+  const source = ['source','ai'].includes(view) || view === 'privacy' && ['source','both'].includes(state.privacyTarget);
+  const site = view === 'web' || view === 'privacy' && ['site','both'].includes(state.privacyTarget);
+  $('source-target').classList.toggle('hidden', !source);
+  $('site-target').classList.toggle('hidden', !site);
+  $('privacy-pages-group').classList.toggle('hidden', view !== 'privacy' || !site);
+  $('target-type-label').textContent = combined ? 'SOURCE + WEBSITE & API' : view === 'ai' ? 'AI & MCP SOURCE' : source ? 'SOURCE CODE' : 'WEBSITE & API';
+  $('target-footer-text').textContent = combined ? '업로드 소스와 인증된 주요 화면을 한 작업에서 검사합니다.' : view === 'ai' ? 'MCP 서버나 에이전트 도구를 실행하지 않고 설정과 소스를 검사합니다.' : source ? '원본 소스를 수정하거나 실행하지 않습니다.' : '기본 내장 검사는 GET 조회만 수행합니다.';
+  renderSkills();
+  renderResults();
+}
+
+function updateConnection() {
+  const enabled = state.settings.llm_enabled && state.settings.model;
+  $('llm-status').classList.toggle('connected', Boolean(enabled));
+  $('llm-status').innerHTML = `<span class="status-dot"></span>${enabled ? escapeHTML(state.settings.model) : 'LLM 미설정'}`;
+  $('llm-status').title = enabled ? '모델이 설정되었습니다. 연결 확인은 설정 화면에서 실행하세요.' : 'Open WebUI 설정이 필요합니다.';
+  $('workspace-name').textContent = state.settings.target_name || '내 프로젝트';
+}
+
+function fillSettings() {
+  const mapping = {'setting-base-url':'base_url','setting-model':'model','setting-source-path':'source_path','setting-site-url':'site_url','setting-target-name':'target_name','setting-timeout':'timeout','setting-max-tokens':'max_tokens'};
+  for (const [id,key] of Object.entries(mapping)) $(id).value = state.settings[key] ?? '';
+  $('setting-api-key').value = '';
+  $('clear-api-key').checked = false;
+  $('setting-llm-enabled').checked = Boolean(state.settings.llm_enabled);
+  $('key-status').textContent = state.settings.has_api_key ? '등록됨 · 빈칸이면 유지' : '미등록';
+  $('setting-api-key').placeholder = state.settings.has_api_key ? '변경할 때만 새 API 키를 입력하세요' : 'Open WebUI API 키 입력';
+}
+
+function settingsPayload() {
+  return {base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
+    model:$('setting-model').value.trim(), llm_enabled:$('setting-llm-enabled').checked, timeout:Number($('setting-timeout').value),
+    max_tokens:Number($('setting-max-tokens').value), target_name:$('setting-target-name').value.trim(),
+    source_path:$('setting-source-path').value.trim(), site_url:$('setting-site-url').value.trim()};
+}
+
+function renderEngines() {
+  $('engine-list').innerHTML = [['semgrep','Semgrep','소스코드 SAST'],['gitleaks','Gitleaks','비밀정보·Git 이력'],['trivy','Trivy','의존성·설정'],['zap','OWASP ZAP','Docker 실행 환경'],['builtin','내장 검사','API 권한·헤더·CORS·개인정보']].map(([id,name,desc]) => `<div class="engine-row"><span>${name}<small>${desc}</small></span><span class="badge ${engineReady(id)?'ready':'missing'}">${engineReady(id)?'사용 가능':'미설치'}</span></div>`).join('');
+}
+
+async function saveSettings() {
+  $('save-settings').disabled = true;
+  try {
+    state.settings = await api('/api/settings', settingsPayload());
+    $('source-path').value = '';
+    $('site-url').value = state.settings.site_url;
+    updateConnection(); fillSettings(); toast('설정을 저장했습니다. 다음 점검부터 적용됩니다.');
+  } catch (e) { toast(e.message, true); }
+  finally { $('save-settings').disabled = false; }
+}
+
+async function fetchModels() {
+  $('fetch-models').disabled = true;
+  $('model-status').textContent = 'Open WebUI 연결을 확인하고 모델을 불러오는 중입니다…';
+  try {
+    const result = await api('/api/models', {base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked});
+    $('model-list').innerHTML = result.models.map((m) => `<option value="${escapeHTML(m.id)}">${escapeHTML(m.name)}</option>`).join('');
+    if (!$('setting-model').value && result.models.length) $('setting-model').value = result.models[0].id;
+    $('model-status').textContent = result.models.length ? `연결 성공 · ${result.models.length}개 모델. 원하는 모델을 선택한 뒤 설정을 저장하세요.` : '연결됐지만 사용 가능한 모델이 없습니다. Open WebUI 모델 설정을 확인하세요.';
+  } catch (e) { $('model-status').textContent = e.message; toast(e.message, true); }
+  finally { $('fetch-models').disabled = false; }
+}
+
+async function openFolder(destination) {
+  state.folderDestination = destination;
+  $('folder-dialog').showModal();
+  $('folder-list').innerHTML = '<p class="folder-empty">폴더 목록을 불러오는 중입니다…</p>';
+  $('select-folder').disabled = true;
+  try { await loadFolder($(destination).value.trim()); }
+  catch (e) { toast(e.message, true); await loadFolder(''); }
+}
+
+async function loadFolder(path) {
+  const data = await api('/api/sources?path=' + encodeURIComponent(path));
+  state.folder = data.path;
+  $('folder-roots').innerHTML = data.roots.map((r) => `<button data-folder="${escapeHTML(r)}">${escapeHTML(r)}</button>`).join('');
+  $('folder-current').textContent = data.path || '위에서 허용된 소스 루트를 선택하세요.';
+  $('folder-list').innerHTML = (data.parent ? `<button class="folder-item" data-folder="${escapeHTML(data.parent)}">↑ 상위 폴더<span>↗</span></button>` : '') + data.directories.map((d) => `<button class="folder-item" data-folder="${escapeHTML(d.path)}">▱ ${escapeHTML(d.name)}<span>›</span></button>`).join('') + (!data.directories.length ? `<p class="folder-empty">${data.path?'하위 폴더가 없습니다. 현재 폴더를 선택할 수 있습니다.':'허용 루트를 선택하면 폴더 목록이 나타납니다.'}</p>` : '');
+  $('select-folder').disabled = !data.path;
+}
+
+async function uploadFolder(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  if (files.length > 5000) return toast('폴더는 최대 5,000개 파일까지 업로드할 수 있습니다.', true);
+  const total = files.reduce((sum,file) => sum + file.size, 0);
+  if (total > 25*1024*1024 || files.some((file) => file.size > 5*1024*1024))
+    return toast('폴더는 전체 25 MB, 개별 파일 5 MB 이하여야 합니다.', true);
+  state.uploading = true; updateStartButton();
+  const rootName = (files[0].webkitRelativePath || files[0].name).split('/')[0];
+  $('upload-status').textContent = rootName + ' · ' + files.length + '개 파일을 읽는 중…';
+  try {
+    const payload = [];
+    for (const file of files) {
+      const data = await new Promise((resolve,reject) => { const reader=new FileReader(); reader.onload=()=>resolve(String(reader.result).split(',')[1]); reader.onerror=()=>reject(new Error('파일을 읽지 못했습니다.')); reader.readAsDataURL(file); });
+      payload.push({path:file.webkitRelativePath || file.name,data});
+    }
+    const result = await api('/api/uploads',{type:'folder',files:payload});
+    $('source-path').value = result.path;
+    $('selected-source').textContent = rootName + ' · 로컬 폴더 · ' + result.files + '개 파일';
+    $('git-history').checked = false;
+    $('upload-status').textContent = rootName + ' · ' + result.files + '개 파일 준비 완료';
+    toast('로컬 폴더를 업로드했습니다. 점검을 시작할 수 있습니다.');
+  } catch(e) { $('upload-status').textContent=e.message; toast(e.message,true); }
+  finally { state.uploading=false; $('folder-upload').value=''; updateStartButton(); }
+}
+
+async function upload(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.zip')) return toast('ZIP 파일을 선택하세요.', true);
+  if (file.size > 25*1024*1024) return toast('ZIP 파일은 최대 25 MB입니다.', true);
+  state.uploading = true; updateStartButton();
+  $('upload-status').textContent = `${file.name} 업로드·압축 해제 중…`;
+  try {
+    const encoded = await new Promise((resolve,reject) => {const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]); reader.onerror = () => reject(new Error('파일을 읽지 못했습니다.')); reader.readAsDataURL(file);});
+    const result = await api('/api/uploads', {data:encoded});
+    $('source-path').value = result.path;
+    $('selected-source').textContent = file.name + ' · ZIP · ' + result.files + '개 파일';
+    $('git-history').checked = false;
+    $('upload-status').textContent = `${file.name} · ${result.files}개 파일 준비 완료`;
+    toast('소스코드를 업로드했습니다. 점검을 시작할 수 있습니다.');
+  } catch (e) { $('upload-status').textContent = e.message; toast(e.message,true); }
+  finally { state.uploading = false; $('zip-upload').value = ''; updateStartButton(); }
+}
+
+function updateAuthMode() {
+  const mode = $('auth-mode').value;
+  $('bearer-auth-fields').classList.toggle('hidden', mode !== 'bearer');
+  $('login-auth-fields').classList.toggle('hidden', !['form','json'].includes(mode));
+}
+
+function clearCredentials() {
+  for (const id of ['token-a','token-b','username-a','password-a','username-b','password-b']) $(id).value = '';
+}
+
+const lines = (id) => $(id).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+async function startScan() {
+  const skills = [...(state.selected[selectionKey()] || [])];
+  if (!skills.length) return toast('점검 항목을 한 개 이상 선택하세요.',true);
+  const kind = state.view;
+  const site = kind === 'web' || kind === 'privacy' && ['site','both'].includes(state.privacyTarget);
+  const source = ['source','ai'].includes(kind) || kind === 'privacy' && ['source','both'].includes(state.privacyTarget);
+  if (site && !$('authorized').checked) return toast('점검 권한이 있는 사이트인지 확인해 주세요.',true);
+  if (site && !$('site-url').value.trim()) return toast('점검 대상 사이트 URL을 입력하세요.',true);
+  if (source && !$('source-path').value.trim()) return toast('소스코드 폴더를 선택하거나 ZIP을 업로드하세요.',true);
+  const options = {kind,skills,privacy_target:state.privacyTarget,target_name:state.settings.target_name || '내 프로젝트',
+    source_path:$('source-path').value.trim(),site_url:$('site-url').value.trim(),authorized:$('authorized').checked,
+    git_history:$('git-history').checked,active_scan:kind==='web' && $('active-scan').checked,use_llm:$('use-llm').checked,
+    auth_mode:$('auth-mode').value,token_a:$('token-a').value.trim(),token_b:$('token-b').value.trim(),
+    username_a:$('username-a').value.trim(),password_a:$('password-a').value,
+    username_b:$('username-b').value.trim(),password_b:$('password-b').value,
+    login_path:$('login-path').value.trim(),verify_path:$('verify-path').value.trim(),
+    username_field:$('username-field').value.trim(),password_field:$('password-field').value.trim(),
+    csrf_field:$('csrf-field').value.trim(),token_field:$('token-field').value.trim(),success_text:$('success-text').value,
+    endpoints:lines('api-endpoints'),object_paths:lines('object-paths'),admin_paths:lines('admin-paths'),page_paths:lines('page-paths'),
+    expected_fields:$('expected-fields').value.split(/[,\r\n]+/).map((value) => value.trim()).filter(Boolean)};
+  $('start-scan').disabled = true;
+  try {
+    const job = await api('/api/jobs',options);
+    clearCredentials();
+    state.resultView = 'execution';
+    state.currentJobs[kind] = job;
+    state.severity = 'all'; state.search = '';
+    if (state.view === kind) renderResults();
+    await refreshHistory(); toast('점검을 시작했습니다.');
+    $('result-content').scrollIntoView({behavior:'smooth',block:'nearest'});
+  } catch (e) { toast(e.message,true); }
+  finally { updateStartButton(); }
+}
+
+function updateStartButton() {
+  const job = state.currentJobs[state.view];
+  const active = job && ACTIVE.has(job.status);
+  $('start-scan').disabled = !state.booted || state.uploading || Boolean(active);
+  $('start-scan').innerHTML = `<span>${state.uploading?'업로드 중…':active?'점검 진행 중…':'점검 시작'}</span><span>${active?'◌':'↗'}</span>`;
+}
+
+function renderHistory() {
+  $('history-list').innerHTML = state.jobs.length ? state.jobs.slice(0,7).map((j) => `<button class="history-item" data-job="${escapeHTML(j.id)}"><span class="history-indicator ${escapeHTML(j.status)}"></span><span><strong>${escapeHTML(j.target_name)} · ${escapeHTML(labels[j.kind])}</strong><small>${escapeHTML(formatTime(j.created_at))} · ${escapeHTML(statusLabels[j.status]||j.status)}</small></span></button>`).join('') : '<p class="history-empty">첫 점검을 시작하면<br>이곳에 기록이 쌓입니다.</p>';
+}
+
+function formatTime(value) { return new Date(value).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
+async function refreshHistory() { state.jobs = await api('/api/jobs'); renderHistory(); }
+
+function renderResults() {
+  if (state.view === 'settings') return;
+  const job = state.currentJobs[state.view];
+  document.querySelectorAll('[data-result-view]').forEach((button) => {
+    const selected = button.dataset.resultView === state.resultView;
+    button.classList.toggle('selected', selected);
+    button.setAttribute('aria-selected', String(selected));
+  });
+  $('cancel-scan').classList.toggle('hidden', !job || !ACTIVE.has(job.status));
+  $('download-report').classList.toggle('hidden', !job);
+  $('result-count').classList.toggle('hidden', !job);
+  $('summary-findings').textContent = job ? String(job.findings.length) : '—';
+  updateStartButton();
+  if (!job) {
+    $('result-content').innerHTML = '<div class="empty-results"><span class="empty-icon">⌕</span><h3>아직 점검 결과가 없습니다</h3><p>대상을 선택하고 첫 점검을 시작하세요.<br>발견 항목과 미검사 범위를 함께 확인할 수 있습니다.</p><span class="empty-tag">EVIDENCE OVER ASSUMPTIONS</span></div>';
+    return;
+  }
+  const searchFocused = document.activeElement?.id === 'result-search';
+  const searchSelection = searchFocused ? document.activeElement.selectionStart : null;
+  $('download-report').href = `/api/jobs/${encodeURIComponent(job.id)}/report`;
+  $('result-count').textContent = String(job.findings.length);
+  const counts = {all:job.findings.length};
+  Object.keys(severityLabels).forEach((s) => counts[s] = job.findings.filter((f) => f.severity === s).length);
+  const findings = job.findings.filter((f) => (state.severity==='all' || f.severity===state.severity) && (!state.search || [f.title,f.location,f.rule].join(' ').toLowerCase().includes(state.search.toLowerCase())));
+  const symbols = {completed:'✓',skipped:'—',failed:'!',partial:'!',running:'◌',cancelled:'×'};
+  const chips = job.checks.map((c) => `<span class="check-chip ${escapeHTML(c.status)}" tabindex="0" title="${escapeHTML(c.message || '실행 중')}"><span class="check-symbol">${symbols[c.status]||'·'}</span>${escapeHTML(c.name)} · ${escapeHTML(statusLabels[c.status]||c.status)}</span>`).join('');
+  const incomplete = job.checks.filter((c) => ['skipped','failed','partial','cancelled'].includes(c.status));
+  const rows = findings.slice(0,200).map((f) => `<tr><td><span class="badge ${escapeHTML(f.severity)}">${escapeHTML(severityLabels[f.severity]||f.severity)}</span></td><td><button class="finding-link" data-finding="${escapeHTML(f.id)}">${escapeHTML(f.title)}</button><small>${escapeHTML(state.skills.find((s)=>s.id===f.skill)?.name||f.skill)}</small></td><td class="result-location" title="${escapeHTML(f.location)}">${escapeHTML(f.location)}${f.line?':'+f.line:''}</td><td>검토 후보 <button class="text-button" data-finding="${escapeHTML(f.id)}" aria-label="${escapeHTML(f.title)} 상세 보기">↗</button></td></tr>`).join('');
+  let llmBlock = '';
+  if (job.llm.status === 'completed') llmBlock = `<div class="llm-report"><div class="llm-report-header">✧ LLM 검토 의견 <span class="badge builtin">${escapeHTML(job.llm.model)}</span></div><div class="llm-report-text">${markdownToHTML(job.llm.text)}</div><p class="llm-report-note">마스킹한 발견 ${job.llm.findings_sent}건을 전달했습니다. 실제 검증 결과와 함께 검토하세요.</p></div>`;
+  else if (job.llm.status==='failed') llmBlock = `<div class="llm-report"><div class="llm-report-header">LLM 분석 실패</div><p class="llm-report-text">${markdownToHTML(job.llm.text)}</p><p class="llm-report-note">스캐너 결과는 보존되었습니다. Open WebUI 설정을 확인하세요.</p></div>`;
+  if (state.resultView === 'all') {
+    const logRows = job.checks.map((check,index) => {
+      const checkFindings = job.findings.filter((finding) => finding.skill === check.skill);
+      const outcome = check.status === 'completed' && checkFindings.length === 0 ? '문제 없음' :
+        check.status === 'completed' ? '발견 ' + checkFindings.length + '건' : (statusLabels[check.status] || check.status);
+      const detail = checkFindings.length ? checkFindings.map((finding) =>
+        '<article class="log-finding"><div><span class="badge ' + escapeHTML(finding.severity) + '">' +
+        escapeHTML(severityLabels[finding.severity] || finding.severity) + '</span><button class="finding-link" data-finding="' +
+        escapeHTML(finding.id) + '">' + escapeHTML(finding.title) + '</button></div><dl><dt>위치</dt><dd>' +
+        escapeHTML(finding.location) + (finding.line ? ':' + finding.line : '') + '</dd><dt>근거</dt><dd>' +
+        escapeHTML(finding.evidence || '추가 근거 확인 필요') + '</dd><dt>필요 조치</dt><dd>' +
+        escapeHTML(finding.recommendation || '수정 및 재검증이 필요합니다.') + '</dd></dl></article>'
+      ).join('') : check.status === 'completed' ?
+        '<div class="log-clean-detail"><span>✓</span><div><strong>탐지된 문제 후보 없음</strong><p>' +
+        escapeHTML(check.message || '설정된 범위의 점검을 완료했습니다.') +
+        '</p><div class="coverage-heading">확인한 세부 항목</div><ul class="coverage-list">' +
+        (checkCoverage[check.skill] || [state.skills.find((skill) => skill.id === check.skill)?.description || '선택한 점검 범위'])
+          .map((item) => '<li><span>✓</span>' + escapeHTML(item) + '</li>').join('') +
+        '</ul><small>이 결과는 위 항목과 실행된 입력 범위에 한정됩니다.</small></div></div>' :
+        '<div class="log-incomplete-detail"><span>!</span><div><strong>' +
+        escapeHTML(statusLabels[check.status] || check.status) + '</strong><p>' +
+        escapeHTML(check.message || '점검이 완료되지 않았습니다.') +
+        '</p><small>설정과 실행 환경을 보완한 뒤 다시 점검하세요.</small></div></div>';
+      return '<tr class="log-main-row"><td>' + (index + 1) + '</td><td><strong>' + escapeHTML(check.name) +
+        '</strong><small>' + escapeHTML(check.skill) + '</small></td><td><span class="check-chip ' +
+        escapeHTML(check.status) + '"><span class="check-symbol">' + (symbols[check.status] || '·') +
+        '</span>' + escapeHTML(outcome) + '</span></td><td class="log-message">' +
+        escapeHTML(check.message || '실행 중') + '</td></tr><tr class="log-detail-row"><td></td><td colspan="3"><details' +
+        (checkFindings.length ? '' : ' open') + '><summary>' +
+        (checkFindings.length ? '발견 세부내용 ' + checkFindings.length + '건' : check.status === 'completed' ? '문제없음 세부내용' : '미완료 세부내용') +
+        '</summary><div class="log-detail-content">' + detail + '</div></details></td></tr>';
+    }).join('');
+    const warnings = job.warnings.length ? '<div class="result-warning">' + job.warnings.map(escapeHTML).join('<br>') + '</div>' : '';
+    $('result-content').innerHTML = '<div class="log-summary"><div><small>전체 점검 항목</small><strong>' +
+      job.checks.length + '</strong></div><div><small>문제 없음</small><strong>' +
+      job.checks.filter((check) => check.status === 'completed' && check.count === 0).length +
+      '</strong></div><div><small>발견 있음</small><strong>' +
+      job.checks.filter((check) => check.count > 0).length + '</strong></div><div><small>미완료</small><strong>' +
+      incomplete.length + '</strong></div></div>' + warnings +
+      '<div class="result-table-wrap"><table class="result-table log-table"><thead><tr><th>#</th><th>점검 항목</th><th>결과</th><th>전체 실행 로그</th></tr></thead><tbody>' +
+      (logRows || '<tr><td colspan="4">점검을 준비하고 있습니다.</td></tr>') +
+      '</tbody></table></div><div class="log-footnote">발견 0건은 설정된 범위에서 탐지 후보가 없었다는 의미이며, 안전을 보증하지 않습니다.</div>';
+    return;
+  }
+  if (state.resultView === 'llm') {
+    if (job.llm.status === 'completed') {
+      $('result-content').innerHTML = '<div class="llm-action-heading"><span>✧</span><div><h3>필요조치사항</h3><p>스캐너 근거와 미검사 범위를 바탕으로 생성한 검토 의견입니다.</p></div><span class="badge builtin">' +
+        escapeHTML(job.llm.model) + '</span></div>' + llmBlock;
+    } else if (job.llm.status === 'failed') {
+      $('result-content').innerHTML = llmBlock;
+    } else {
+      const message = job.llm.status === 'disabled' ? '이 점검에서는 LLM 분석을 사용하지 않았습니다. 점검 시작 전에 로컬 LLM 분석 추가를 선택하세요.' :
+        job.llm.status === 'cancelled' ? 'LLM 분석이 중지되었습니다.' : '점검 결과 수집 후 LLM이 필요조치사항을 분석합니다.';
+      $('result-content').innerHTML = '<div class="empty-results"><span class="empty-icon">✧</span><h3>필요조치사항</h3><p>' +
+        escapeHTML(message) + '</p></div>';
+    }
+    return;
+  }
+  $('result-content').innerHTML = `<div class="job-banner"><span class="job-status-icon ${escapeHTML(job.status)}">${ACTIVE.has(job.status)?'<span class="spinner"></span>':['partial','failed'].includes(job.status)?'!':'✓'}</span><div><h3>${escapeHTML(job.message)}</h3><p>${escapeHTML(job.target)} · ${escapeHTML(formatTime(job.created_at))}</p></div><span class="badge ${ACTIVE.has(job.status)?'low':job.status==='completed'?'ready':'missing'}">${escapeHTML(statusLabels[job.status]||job.status)}</span></div><div class="check-grid">${chips||'<span class="check-chip">점검을 준비하고 있습니다.</span>'}</div><div class="result-stats"><span>검사 파일 ${job.stats.files_scanned||0}개</span><span>내장 HTTP 요청 ${job.stats.requests||0}회</span><span>발견 ${job.findings.length}건</span><span>미완료 항목 ${incomplete.length}개</span></div>${incomplete.length?`<div class="result-warning">${incomplete.map((c)=>`${escapeHTML(c.name)}: ${escapeHTML(c.message)}`).join('<br>')}</div>`:''}${job.warnings.length?`<div class="result-warning">${job.warnings.map(escapeHTML).join('<br>')}</div>`:''}<div class="result-toolbar"><div class="severity-filters">${Object.entries({all:'전체',...severityLabels}).map(([s,name])=>`<button class="severity-filter ${state.severity===s?'selected':''}" data-severity="${s}">${name} ${counts[s]||0}</button>`).join('')}</div><input id="result-search" aria-label="발견 항목 검색" placeholder="발견 항목 또는 경로 검색" value="${escapeHTML(state.search)}"></div><div class="result-table-wrap">${rows?`<table class="result-table"><thead><tr><th>심각도</th><th>발견 항목</th><th>위치</th><th>검증 상태</th></tr></thead><tbody>${rows}</tbody></table>`:`<div class="table-empty">${ACTIVE.has(job.status)?'점검 결과를 수집하고 있습니다.':state.search||state.severity!=='all'?'검색 조건에 맞는 발견 항목이 없습니다.':'설정된 검사에서 발견 항목이 없습니다. 검사 범위와 미검사 항목을 확인하세요.'}</div>`}</div>${findings.length>200?'<div class="table-empty">화면에는 200건만 표시합니다. 전체 결과는 JSON으로 내보내세요.</div>':''}`;
+  if (searchFocused) { $('result-search').focus(); if (searchSelection!==null) $('result-search').setSelectionRange(searchSelection,searchSelection); }
+}
+
+function showFinding(id) {
+  const finding = state.currentJobs[state.view]?.findings.find((f)=>f.id===id);
+  if (!finding) return;
+  $('finding-title').textContent = finding.title;
+  const skill = state.skills.find((s)=>s.id===finding.skill);
+  $('finding-body').innerHTML = `<div class="finding-meta"><span class="badge ${escapeHTML(finding.severity)}">${escapeHTML(severityLabels[finding.severity])}</span><span class="subtle-label">검토 후보 · 실제 영향 확인 필요</span></div><div class="finding-section"><h3>발견 위치</h3><pre>${escapeHTML(finding.location)}${finding.line?':'+finding.line:''}</pre></div><div class="finding-section"><h3>근거 · 민감정보 마스킹</h3><pre>${escapeHTML(finding.evidence||'추가 근거를 확인하세요.')}</pre></div><div class="finding-section"><h3>수정·검증 방향</h3><p>${escapeHTML(finding.recommendation)}</p></div><div class="finding-section"><h3>적용 스킬</h3><a href="${escapeHTML(skill?.url||'#')}" target="_blank" rel="noopener noreferrer">${escapeHTML(finding.skill)} ↗</a></div>`;
+  $('finding-dialog').showModal();
+}
+
+async function poll() {
+  if (!state.booted || state.fetching) return;
+  state.fetching = true;
+  try {
+    for (const [kind,job] of Object.entries(state.currentJobs)) {
+      if (!ACTIVE.has(job.status)) continue;
+      const latest = await api(`/api/jobs/${encodeURIComponent(job.id)}`);
+      state.currentJobs[kind] = latest;
+      if (state.view === kind) renderResults();
+    }
+    if (state.jobs.some((j)=>ACTIVE.has(j.status)) || Object.values(state.currentJobs).some((j)=>ACTIVE.has(j.status))) await refreshHistory();
+  } catch (e) { /* Retain the report and retry after a transient network failure. */ }
+  finally { state.fetching = false; }
+}
+
+async function boot() {
+  $('start-scan').disabled = true;
+  try {
+    const data = await api('/api/bootstrap');
+    Object.assign(state,{settings:data.settings,skills:data.skills,tools:data.tools,jobs:data.jobs,csrf:data.csrf,booted:true});
+    $('source-path').value = '';
+    $('site-url').value = state.settings.site_url;
+    $('use-llm').checked = Boolean(state.settings.llm_enabled);
+    for (const kind of ['source','web','privacy','ai']) {
+      const recent = data.jobs.find((j)=>j.kind===kind);
+      if (recent) state.currentJobs[kind] = await api(`/api/jobs/${encodeURIComponent(recent.id)}`);
+    }
+    updateConnection(); updateAuthMode(); renderHistory(); setView('source');
+    state.pollTimer = setInterval(poll,1500);
+  } catch (e) { $('boot-error').textContent = `${e.message} 화면을 새로고침해 다시 연결하세요.`; $('boot-error').classList.remove('hidden'); }
+}
+
+document.addEventListener('click', async (event) => {
+  const view = event.target.closest('[data-view]');
+  if (view) setView(view.dataset.view);
+  if (event.target.closest('.dialog-close')) event.target.closest('dialog').close();
+  const privacy = event.target.closest('[data-privacy-target]');
+  if (privacy) { state.privacyTarget = privacy.dataset.privacyTarget; document.querySelectorAll('[data-privacy-target]').forEach((b)=>b.classList.toggle('selected',b===privacy)); setView('privacy'); }
+  const folder = event.target.closest('[data-folder]');
+  if (folder) { try { await loadFolder(folder.dataset.folder); } catch (e) { toast(e.message,true); } }
+  const history = event.target.closest('[data-job]');
+  if (history) { try { const job = await api(`/api/jobs/${encodeURIComponent(history.dataset.job)}`); state.currentJobs[job.kind] = job; setView(job.kind); } catch (e) { toast(e.message,true); } }
+  const resultView = event.target.closest('[data-result-view]');
+  if (resultView) { state.resultView = resultView.dataset.resultView; renderResults(); }
+  const severity = event.target.closest('[data-severity]');
+  if (severity) { state.severity=severity.dataset.severity; renderResults(); }
+  const finding = event.target.closest('[data-finding]');
+  if (finding) showFinding(finding.dataset.finding);
+});
+document.addEventListener('change',(event)=>{ if(event.target.id==='auth-mode') updateAuthMode(); if (event.target.dataset.skill) { const set = state.selected[selectionKey()]; if(event.target.checked)set.add(event.target.dataset.skill);else set.delete(event.target.dataset.skill); } });
+document.addEventListener('input',(event)=>{ if(event.target.id==='result-search'){ state.search=event.target.value; renderResults(); } });
+$('start-scan').addEventListener('click',startScan);
+$('save-settings').addEventListener('click',saveSettings);
+$('fetch-models').addEventListener('click',fetchModels);
+$('workspace-button').addEventListener('click',()=>setView('settings'));
+$('zip-upload').addEventListener('change',(e)=>upload(e.target.files[0]));
+$('folder-upload').addEventListener('change',(e)=>uploadFolder(e.target.files));
+for(const name of ['dragenter','dragover']) $('upload-zone').addEventListener(name,(e)=>{e.preventDefault();$('upload-zone').classList.add('dragover');});
+for(const name of ['dragleave','drop']) $('upload-zone').addEventListener(name,(e)=>{e.preventDefault();$('upload-zone').classList.remove('dragover');if(name==='drop')upload(e.dataTransfer.files[0]);});
+$('refresh-history').addEventListener('click',()=>refreshHistory().catch((e)=>toast(e.message,true)));
+$('cancel-scan').addEventListener('click',async()=>{ const job=state.currentJobs[state.view]; if(!job)return;try{const data=await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`,{});toast(data.message);}catch(e){toast(e.message,true);} });
+$('show-playbooks').addEventListener('click',()=>{ $('playbooks-list').innerHTML=state.skills.map((s)=>`<a class="playbook-item" href="${escapeHTML(s.url)}" target="_blank" rel="noopener noreferrer"><div>${escapeHTML(s.name)}<small>${escapeHTML(s.id)}</small></div><span>↗</span></a>`).join('');$('playbooks-dialog').showModal(); });
+document.querySelector('.tabs').addEventListener('keydown',(event)=>{ const tabs=[...document.querySelectorAll('.tab')];const index=tabs.indexOf(document.activeElement);if(index<0)return;let next;if(event.key==='ArrowRight')next=(index+1)%tabs.length;if(event.key==='ArrowLeft')next=(index+tabs.length-1)%tabs.length;if(next!==undefined){event.preventDefault();tabs[next].focus();setView(tabs[next].dataset.view);} });
+boot();
