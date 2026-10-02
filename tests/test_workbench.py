@@ -24,6 +24,7 @@ os.environ["SECURITY_SOURCE_ROOTS"] = TEST_ROOT.name
 from security_app.catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
                                   DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, BY_ENGINE, CATALOG)
 from security_app import llm
+from security_app.guide_prompts import profile
 from security_app.network import scoped_url, fetch
 from security_app.scanning import redact, Scan, Cancelled
 from security_app.storage import prepare, upload_zip, upload_folder, resolve_source, DEFAULT_SETTINGS, DATA
@@ -390,6 +391,18 @@ class WorkbenchTests(unittest.TestCase):
         self.assertNotIn("synthetic@example.test", payload["messages"][1]["content"])
         self.assertNotIn("secret-token-for-test", payload["messages"][1]["content"])
         self.assertNotIn("synthetic@example.test", result["text"])
+        self.assertEqual(result["profile"], "source-guide")
+        self.assertIn("허가된 화이트박스 점검", payload["messages"][0]["content"])
+
+    def test_security_guide_prompt_profiles(self):
+        self.assertEqual(profile({"kind": "source"})[0], "source-guide")
+        self.assertEqual(profile({"kind": "ai"})[0], "source-guide")
+        self.assertEqual(profile({"kind": "web"})[0], "blackbox-guide")
+        self.assertEqual(profile({"kind": "privacy", "privacy_target": "site"})[0], "blackbox-guide")
+        self.assertEqual(profile({"kind": "privacy", "privacy_target": "both"})[0], "combined-guide")
+        blackbox = profile({"kind": "web"})[2]
+        self.assertIn("[승인 필요]", blackbox)
+        self.assertIn("대상 밖 도메인", blackbox)
 
     def test_zap_authenticated_headers(self):
         event = threading.Event()

@@ -128,6 +128,7 @@ class Manager:
             display_target = ("업로드 소스 + " + options["site_url"]) if combined else options.get("source_path", options.get("site_url"))
             job = {"id": identifier, "kind": options["kind"], "status": "queued", "created_at": now(), "finished_at": None,
                    "target_name": options["target_name"], "target": display_target,
+                   "privacy_target": options["privacy_target"] if options["kind"] == "privacy" else None,
                    "skills": options["skills"], "active_scan": options["active_scan"], "checks": [], "findings": [], "warnings": [],
                    "stats": {}, "message": "점검을 준비하고 있습니다.", "llm": {"status": "pending" if options["use_llm"] else "disabled"}}
             known = [settings.get("api_key", ""), options.get("token_a", ""), options.get("token_b", ""),

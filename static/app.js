@@ -141,7 +141,7 @@ function renderSkills() {
   const canLLM = state.settings.llm_enabled && state.settings.model;
   $('use-llm').disabled = !canLLM;
   if (!canLLM) $('use-llm').checked = false;
-  $('llm-option-hint').textContent = canLLM ? `모델: ${state.settings.model}` : '설정에서 Open WebUI와 모델을 연결하세요.';
+  $('llm-option-hint').textContent = canLLM ? `모델: ${state.settings.model} · 탭별 보안점검 안내서 프롬프트 자동 적용` : '설정에서 Open WebUI와 모델을 연결하세요.';
   updateStartButton();
 }
 
@@ -375,7 +375,7 @@ function renderResults() {
   const incomplete = job.checks.filter((c) => ['skipped','failed','partial','cancelled'].includes(c.status));
   const rows = findings.slice(0,200).map((f) => `<tr><td><span class="badge ${escapeHTML(f.severity)}">${escapeHTML(severityLabels[f.severity]||f.severity)}</span></td><td><button class="finding-link" data-finding="${escapeHTML(f.id)}">${escapeHTML(f.title)}</button><small>${escapeHTML(state.skills.find((s)=>s.id===f.skill)?.name||f.skill)}</small></td><td class="result-location" title="${escapeHTML(f.location)}">${escapeHTML(f.location)}${f.line?':'+f.line:''}</td><td>검토 후보 <button class="text-button" data-finding="${escapeHTML(f.id)}" aria-label="${escapeHTML(f.title)} 상세 보기">↗</button></td></tr>`).join('');
   let llmBlock = '';
-  if (job.llm.status === 'completed') llmBlock = `<div class="llm-report"><div class="llm-report-header">✧ LLM 검토 의견 <span class="badge builtin">${escapeHTML(job.llm.model)}</span></div><div class="llm-report-text">${markdownToHTML(job.llm.text)}</div><p class="llm-report-note">마스킹한 발견 ${job.llm.findings_sent}건을 전달했습니다. 실제 검증 결과와 함께 검토하세요.</p></div>`;
+  if (job.llm.status === 'completed') llmBlock = `<div class="llm-report"><div class="llm-report-header">✧ LLM 검토 의견 <span class="badge builtin">${escapeHTML(job.llm.profile_name||'안내서 점검')}</span><span class="badge builtin">${escapeHTML(job.llm.model)}</span></div><div class="llm-report-text">${markdownToHTML(job.llm.text)}</div><p class="llm-report-note">보안점검 안내서 프로필로 마스킹한 발견 ${job.llm.findings_sent}건을 검토했습니다. 실제 검증 결과와 함께 확인하세요.</p></div>`;
   else if (job.llm.status==='failed') llmBlock = `<div class="llm-report"><div class="llm-report-header">LLM 분석 실패</div><p class="llm-report-text">${markdownToHTML(job.llm.text)}</p><p class="llm-report-note">스캐너 결과는 보존되었습니다. Open WebUI 설정을 확인하세요.</p></div>`;
   if (state.resultView === 'all') {
     const logRows = job.checks.map((check,index) => {
