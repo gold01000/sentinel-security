@@ -9,6 +9,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import llm
+from .discovery import discover
 from .catalog import CATALOG, UPSTREAM_COMMIT
 from .jobs import Manager
 from .network import validate_url
@@ -166,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
                 draft["llm_enabled"] = False
                 settings = merge_settings(draft, current)
                 return self.reply(200, {"models": llm.models(settings)})
+            if path == "/api/discovery":
+                return self.reply(200, discover(body, load_settings()))
             if path == "/api/uploads":
                 if body.get("type") == "folder":
                     return self.reply(201, upload_folder(body.get("files")))

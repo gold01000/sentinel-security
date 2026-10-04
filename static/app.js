@@ -512,3 +512,24 @@ $('cancel-scan').addEventListener('click',async()=>{ const job=state.currentJobs
 $('show-playbooks').addEventListener('click',()=>{ $('playbooks-list').innerHTML=state.skills.map((s)=>`<a class="playbook-item" href="${escapeHTML(s.url)}" target="_blank" rel="noopener noreferrer"><div>${escapeHTML(s.name)}<small>${escapeHTML(s.id)}</small></div><span>↗</span></a>`).join('');$('playbooks-dialog').showModal(); });
 document.querySelector('.tabs').addEventListener('keydown',(event)=>{ const tabs=[...document.querySelectorAll('.tab')];const index=tabs.indexOf(document.activeElement);if(index<0)return;let next;if(event.key==='ArrowRight')next=(index+1)%tabs.length;if(event.key==='ArrowLeft')next=(index+tabs.length-1)%tabs.length;if(next!==undefined){event.preventDefault();tabs[next].focus();setView(tabs[next].dataset.view);} });
 boot();
+
+$('discover-api').addEventListener('click', async () => {
+  if (!$('authorized').checked) return toast('점검 권한이 있는 사이트인지 확인해 주세요.', true);
+  const button = $('discover-api'); button.disabled = true;
+  $('discovery-results').textContent = '페이지와 JavaScript에서 API 경로를 찾는 중입니다…';
+  const target = $('site-url').value.trim();
+  try {
+    const body = {site_url:target, authorized:true, page_paths:lines('page-paths'), auth_mode:$('auth-mode').value};
+    for (const [key,id] of Object.entries({token_a:'token-a',username_a:'username-a',password_a:'password-a',login_path:'login-path',verify_path:'verify-path',username_field:'username-field',password_field:'password-field',csrf_field:'csrf-field',token_field:'token-field',success_text:'success-text'})) body[key] = $(id).value;
+    const data = await api('/api/discovery',body);
+    if ($('site-url').value.trim() !== target) { $('discovery-results').textContent = '대상 URL이 변경되었습니다. 다시 탐색하세요.'; return; }
+    $('discovery-results').innerHTML = `<p>${data.candidates.length}개 후보 · ${data.resources_scanned}개 리소스 분석</p><p class="field-hint">${escapeHTML(data.message)}</p>` + data.warnings.map(x=>`<p>${escapeHTML(x)}</p>`).join('') + data.candidates.map(x=>`<label class="checkbox-line"><input type="checkbox" data-discovered-path="${escapeHTML(x.path)}"><span>${escapeHTML(x.path)}<small>출처: ${escapeHTML(x.sources.join(', '))}</small></span></label>`).join('') + (data.candidates.length ? '<button type="button" class="button secondary" id="apply-discovered">선택 경로를 인증 검사 목록에 추가</button>' : '정적 경로 후보를 발견하지 못했습니다.');
+    if ($('apply-discovered')) $('apply-discovered').addEventListener('click',()=>{
+      if ($('site-url').value.trim() !== target) return toast('대상 URL이 변경되었습니다. 다시 탐색하세요.',true);
+      const paths = [...new Set([...lines('api-endpoints'), ...[...document.querySelectorAll('[data-discovered-path]:checked')].map(x=>x.dataset.discoveredPath)])];
+      if (paths.length > 30) return toast('인증 검사 경로는 최대 30개입니다.',true);
+      $('api-endpoints').value = paths.join('\n'); toast('선택 경로를 추가했습니다. 인증 필수 API인지 확인한 뒤 점검하세요.');
+    });
+  } catch(e) { $('discovery-results').textContent = e.message; }
+  finally { button.disabled = false; }
+});

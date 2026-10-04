@@ -55,6 +55,9 @@
 <label for="success-text">로그인 확인 응답의 성공 문구 <small>선택</small></label><input id="success-text" placeholder="내 계정">
 </div>
 <p class="field-hint">로그인 요청만 POST로 전송합니다. 자격 증명은 작업 중 메모리에서만 사용하고 작업 접수 후 입력란에서 지웁니다.</p>
+<button type="button" class="button secondary" id="discover-api">API 경로 자동 발견</button>
+<p class="field-hint">페이지와 동일 출처 JavaScript에서 경로 후보를 찾습니다. 발견한 API는 자동 호출하지 않습니다. 확인한 경로를 검사 목록에 추가하세요.</p>
+<div id="discovery-results" aria-live="polite"></div>
 <label for="api-endpoints">인증 필수 API 경로</label><textarea id="api-endpoints" rows="3" placeholder="/api/me&#10;/api/account"></textarea>
 <label for="object-paths">사용자 B 소유 비공개 객체 경로</label><textarea id="object-paths" rows="2" placeholder="/api/orders/사용자-B의-주문-ID"></textarea>
 <label for="admin-paths">관리자 전용 GET API</label><textarea id="admin-paths" rows="2" placeholder="/api/admin/users"></textarea>
