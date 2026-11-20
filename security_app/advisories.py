@@ -1,0 +1,551 @@
+"""Security advisory intake, parsing, consistency checks, matching and action plans.
+
+Advisories (typically KISA/NCSC PDF bulletins converted from HWP) are parsed with deterministic
+rules into products and version rows. A person must review and confirm the extraction before
+it is used for matching. Nothing here modifies systems: action plans are suggestions only.
+"""
+import datetime
+import re
+
+KNOWN_PRODUCTS = {
+    # key: (display name, alias regex, typo-check words)
+    "gitlab": ("GitLab", r"git\s*lab", ["gitlab"]),
+    "git": ("Git", r"(?<![\w-])git(?!\s*lab|hub|\w)", ["git"]),
+    "cisco-asa": ("Cisco ASA", r"\bASA\b", []),
+    "cisco-ftd": ("Cisco FTD", r"\bFTD\b", []),
+    "linux-kernel": ("Linux 커널", r"linux\s*(?:kernel|커널)|리눅스\s*커널", ["linux"]),
+    "php": ("PHP", r"\bPHP\b", ["php"]),
+    "postgresql": ("PostgreSQL", r"postgre(?:s|sql)", ["postgresql"]),
+    "openssl": ("OpenSSL", r"openssl", ["openssl"]),
+    "openssh": ("OpenSSH", r"openssh", ["openssh"]),
+    "nginx": ("nginx", r"\bnginx\b", ["nginx"]),
+    "apache-httpd": ("Apache HTTP Server", r"apache\s*(?:http|httpd)|\bhttpd\b", []),
+    "tomcat": ("Apache Tomcat", r"tomcat", ["tomcat"]),
+    "mysql": ("MySQL", r"\bmysql\b", ["mysql"]),
+    "mariadb": ("MariaDB", r"mariadb", ["mariadb"]),
+    "redis": ("Redis", r"\bredis\b", ["redis"]),
+    "nodejs": ("Node.js", r"node\.?js", ["nodejs"]),
+    "python": ("Python", r"\bpython\b", ["python"]),
+    "docker": ("Docker Engine", r"\bdocker\b", ["docker"]),
+    "jenkins": ("Jenkins", r"jenkins", ["jenkins"]),
+    "sudo": ("sudo", r"\bsudo\b", []),
+}
+OPS = {"이상": ">=", "초과": ">", "미만": "<", "이하": "<="}
+VERSION_TOKEN = r"\d+(?:\.\d+)*[a-z]?\d*"
+VER_EXPR_RE = re.compile(rf"({VERSION_TOKEN})\s*(이상|초과|미만|이하)?")
+VERSION_CELL_RE = re.compile(rf"^(?:{VERSION_TOKEN})(?:\s*(?:이상|초과|미만|이하))?(?:\s*,?\s*(?:{VERSION_TOKEN})\s*(?:이상|초과|미만|이하))?$")
+CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}")
+WATERMARK_RE = re.compile(r"xxx\.xxx\.\d{1,3}\.\d{1,3}|ncti-\d+|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\s+\S+\.\s+\d{4}\.\d{2}\.\d{2}")
+DATE_RE = re.compile(r"\[\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\s*\]")
+SEVERITY_RE = re.compile(r"(Critical|High|Medium|Low|긴급|높음|중간|낮음)\s*,?\s*(CVSS\s*v?\d(?:\.\d)?\s*\d+(?:\.\d)?)?", re.I)
+SECTION2_RE = re.compile(r"[❷➋②]")
+SECTION3_RE = re.compile(r"[❸➌③]")
+SUBSECTION_RE = re.compile(r"^\s*([가나다라마바사아자차카타파하])\.\s*(.*)$")
+STATUS_LABELS = {"affected": "해당", "patched": "패치됨", "not_affected": "해당 없음", "review": "확인 필요"}
+
+
+# ---------------------------------------------------------------- versions
+
+def vparts(value):
+    """Split a version into comparable parts: numbers compare numerically, text after."""
+    value = str(value).strip().lstrip("vV")
+    parts = []
+    for token in re.findall(r"\d+|[a-z]+", value.lower()):
+        parts.append((0, int(token)) if token.isdigit() else (-1, token))
+    return parts
+
+
+def vcmp(a, b):
+    pa, pb = vparts(a), vparts(b)
+    width = max(len(pa), len(pb))
+    pa += [(0, 0)] * (width - len(pa))
+    pb += [(0, 0)] * (width - len(pb))
+    return (pa > pb) - (pa < pb)
+
+
+def ncomponents(value):
+    return len(re.findall(r"\d+", str(value)))
+
+
+def prefix(value, n):
+    return ".".join(re.findall(r"\d+", str(value))[:n])
+
+
+def bump(value):
+    nums = re.findall(r"\d+", str(value))
+    nums[-1] = str(int(nums[-1]) + 1)
+    return ".".join(nums)
+
+
+def upstream_version(raw):
+    """Extract an upstream-looking version from package or banner strings."""
+    text = str(raw or "").strip()
+    text = re.sub(r"^\d+:", "", text)  # dpkg epoch
+    m = re.search(r"\d+(?:\.\d+)+(?:p\d+)?|\d+", text)
+    return m.group(0) if m else ""
+
+
+def parse_scope(affected, fixed, label=""):
+    """Turn an affected-version cell into a scope dict. Returns (scope, notes)."""
+    tokens = [(v, o or "") for v, o in VER_EXPR_RE.findall(affected or "")]
+    scope = {"lo": None, "lo_inc": True, "hi": None, "hi_inc": False}
+    notes = []
+    fixed = [f for f in fixed if f]
+    if not tokens:
+        if fixed:
+            f = min(fixed, key=vparts)
+            n = max(2, ncomponents(f) - 1)
+            scope.update(lo=prefix(f, n), hi=bump(prefix(f, n)))
+            notes.append("영향 버전이 명시되지 않아 수정 버전의 계열로 범위를 추정")
+        return scope, notes
+    for v, o in tokens:
+        if o in ("이상", "초과"):
+            scope.update(lo=v, lo_inc=o == "이상")
+        elif o == "미만":
+            scope.update(hi=v, hi_inc=False)
+        elif o == "이하":
+            if fixed and ncomponents(v) < ncomponents(fixed[0]) and prefix(fixed[0], ncomponents(v)) == prefix(v, 99):
+                scope.update(hi=bump(v), hi_inc=False)  # "9.16 이하" means the whole 9.16 line and older
+            else:
+                scope.update(hi=v, hi_inc=True)
+        else:  # bare branch, e.g. "9.18"
+            scope.update(lo=v, lo_inc=True, hi=bump(v), hi_inc=False)
+    if scope["lo"] is None and scope["hi"] and not scope["hi_inc"] and "이하" not in label and len(tokens) == 1 \
+            and tokens[0][1] == "미만" and ncomponents(scope["hi"]) >= 2:
+        scope["lo"] = prefix(scope["hi"], ncomponents(scope["hi"]) - 1)
+        notes.append(f"하한이 없어 {scope['lo']} 계열로 범위를 해석")
+    return scope, notes
+
+
+def in_scope(version, scope):
+    if scope["lo"] is not None:
+        c = vcmp(version, scope["lo"])
+        if c < 0 or (c == 0 and not scope["lo_inc"]):
+            return False
+    if scope["hi"] is not None:
+        c = vcmp(version, scope["hi"])
+        if c > 0 or (c == 0 and not scope["hi_inc"]):
+            return False
+    return True
+
+
+def scope_text(scope):
+    parts = []
+    if scope["lo"]:
+        parts.append(f"{scope['lo']} {'이상' if scope['lo_inc'] else '초과'}")
+    if scope["hi"]:
+        parts.append(f"{scope['hi']} {'이하' if scope['hi_inc'] else '미만'}")
+    return " ~ ".join(parts) or "전체"
+
+
+# ---------------------------------------------------------------- parsing
+
+def product_key(text):
+    for key, (_, pattern, _) in KNOWN_PRODUCTS.items():
+        if re.search(pattern, text or "", re.I):
+            return key
+    return ""
+
+
+def edit_distance(a, b):
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def typo_hints(text):
+    hints = []
+    for word in set(re.findall(r"[A-Za-z][A-Za-z.]{2,}", text or "")):
+        low = word.lower()
+        for key, (name, _, words) in KNOWN_PRODUCTS.items():
+            for w in words:
+                if low != w and len(w) >= 4 and edit_distance(low, w) == 1:
+                    hints.append((word, name))
+    return sorted(set(hints))
+
+
+FOOTER_RE = re.compile(r"^\s*(?:\[\s*보안권고문[^\]]*\]\s*\d*|-?\s*\d{1,3}\s*-?)\s*$")
+
+
+def clean_text(text):
+    lines = [line for line in text.replace("\f", "\n").splitlines()
+             if not WATERMARK_RE.search(line) and not FOOTER_RE.match(line)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def split_columns(line):
+    cols, pos = [], 0
+    for m in re.finditer(r"\S(?:.*?\S)?(?=\s{2,}|$)", line):
+        cols.append((m.start(), m.group(0).strip()))
+        pos = m.end()
+    return cols
+
+
+def parse_table_lines(lines, default_label=""):
+    """Parse '제품 | 영향받는 버전 | 패치 버전' tables in layout text into rows."""
+    header_pos = None
+    rows, pending = [], None
+
+    def finalize():
+        nonlocal pending
+        if pending and (pending["affected"] or pending["fixed"]):
+            rows.append(pending)
+        pending = None
+
+    for line in lines:
+        if "영향받는 버전" in line or "영향 받는 버전" in line:
+            a = line.find("영향")
+            f = line.find("패치 버전") if "패치 버전" in line else line.find("수정 버전")
+            header_pos = (a, f if f > 0 else a + 25)
+            label_cols = [c for c in split_columns(line[:a]) if c[1] not in ("제품", "제품명")]
+            if label_cols:
+                default_label = " ".join(c[1] for c in label_cols)
+            continue
+        if header_pos is None:
+            continue
+        cols = split_columns(line)
+        if not cols:
+            continue
+        label, versions = "", []
+        for start, text in cols:
+            if VERSION_CELL_RE.match(text) and ("." in text or re.search("이상|초과|미만|이하", text)):
+                versions.append((start, text))
+            elif re.search(r"[A-Za-z가-힣]", text) and not CVE_RE.search(text):
+                label = (label + " " + text).strip()
+        if not versions:
+            if label and pending is not None and not pending["label"]:
+                pending["label"] = label
+            continue
+        affected, fixed = "", []
+        mid = (header_pos[0] + header_pos[1]) / 2 + 4
+        for start, text in versions:
+            if start + len(text) / 2 >= mid or (len(versions) == 2 and (start, text) == versions[-1]):
+                fixed.append(VER_EXPR_RE.match(text).group(1))
+            else:
+                affected = text
+        if affected and fixed:
+            finalize()
+            rows.append({"label": label, "affected": affected, "fixed": fixed})
+        elif fixed and not affected:
+            if pending is None:
+                pending = {"label": label, "affected": "", "fixed": []}
+            pending["fixed"].extend(fixed)
+            if label and not pending["label"]:
+                pending["label"] = label
+        else:  # affected only
+            if pending is not None and pending["affected"]:
+                finalize()
+            if pending is None:
+                pending = {"label": label, "affected": "", "fixed": []}
+            pending["affected"] = affected
+            if label and not pending["label"]:
+                pending["label"] = label
+    finalize()
+    # Assign labels to unlabeled rows: blocks split by a new label or a version that drops.
+    blocks, current = [], []
+    last_version = None
+    for row in rows:
+        first = (VER_EXPR_RE.findall(row["affected"]) or [(row["fixed"][0] if row["fixed"] else "0", "")])[0][0]
+        if current and ((row["label"] and any(r["label"] and r["label"] != row["label"] for r in current))
+                        or (last_version and vcmp(first, last_version) < 0)):
+            blocks.append(current)
+            current = []
+        current.append(row)
+        last_version = first
+    if current:
+        blocks.append(current)
+    for block in blocks:
+        name = next((r["label"] for r in block if r["label"]), default_label)
+        for r in block:
+            r["label"] = r["label"] or name
+    return rows, default_label
+
+
+def parse_advisory(text, source_name=""):
+    """Parse cleaned advisory text into a structured, reviewable record."""
+    text = clean_text(text)
+    lines = text.splitlines()
+    record = {"title": "", "date": "", "source_name": source_name, "cves": [], "severity": {}, "references": [],
+              "products": [], "actions": [], "warnings": [], "text": text}
+    date_idx = next((i for i, l in enumerate(lines) if DATE_RE.search(l)), None)
+    if date_idx is not None:
+        y, m, d = DATE_RE.search(lines[date_idx]).groups()
+        record["date"] = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+        record["title"] = re.sub(r"\s+", " ", " ".join(l.strip() for l in lines[:date_idx] if l.strip()))
+    else:
+        record["title"] = next((l.strip() for l in lines if l.strip()), source_name)
+    record["cves"] = list(dict.fromkeys(CVE_RE.findall(text)))
+    s2 = next((i for i, l in enumerate(lines) if SECTION2_RE.search(l)), len(lines))
+    s3 = next((i for i, l in enumerate(lines) if SECTION3_RE.search(l) and i > s2), len(lines))
+    summary = lines[:s2]
+    # Severity per CVE from the summary table.
+    sev_found = []
+    for i, line in enumerate(summary):
+        m = next((m for m in SEVERITY_RE.finditer(line) if m.group(2)), None)
+        if not m:
+            continue
+        label = re.sub(r"\s+", " ", m.group(0)).strip()
+        near = CVE_RE.findall(line) or CVE_RE.findall(" ".join(summary[max(0, i - 2):i + 3]))
+        sev_found.append(label)
+        for cve in near:
+            record["severity"].setdefault(cve, label)
+    if len(set(sev_found)) == 1:
+        for cve in record["cves"]:
+            record["severity"].setdefault(cve, sev_found[0])
+    # Subsections in section 2.
+    body = lines[s2 + 1:s3]
+    sections, current = [], None
+    for line in body:
+        m = SUBSECTION_RE.match(line)
+        if m and CVE_RE.search(m.group(2)):
+            current = {"heading": m.group(2).strip(), "lines": []}
+            sections.append(current)
+        elif current is not None:
+            current["lines"].append(line)
+    if not sections:
+        sections = [{"heading": "", "lines": body}]
+    covered = set()
+    for sec in sections:
+        cves = CVE_RE.findall(sec["heading"])
+        if len(sections) == 1 and (not cves or "등" in sec["heading"]):
+            cves = record["cves"]
+        covered.update(cves)
+        rows, default_label = parse_table_lines(sec["lines"])
+        summary_text = " ".join(l for l in summary if any(c in l for c in cves))
+        fallback_key = product_key(default_label) or product_key(summary_text) or product_key(" ".join(sec["lines"]))
+        by_key = {}
+        for r in rows:
+            key = product_key(r["label"]) or fallback_key
+            by_key.setdefault(key, []).append(r)
+        for key, krows in by_key.items():
+            record["products"].append({"key": key, "label": KNOWN_PRODUCTS[key][0] if key in KNOWN_PRODUCTS else krows[0]["label"],
+                                       "cves": cves, "rows": [{"label": r["label"], "affected": r["affected"],
+                                                                "fixed": ", ".join(r["fixed"])} for r in krows]})
+        if not rows:
+            # Fixed-version lists without a table (e.g. "업스트림 수정 버전 2.50.2, 2.51.3 ...").
+            source = summary_text or " ".join(summary)
+            fixed = []
+            for i, line in enumerate(summary):
+                if re.search(r"수정\s*버전", line):
+                    window = " ".join(summary[i:i + 6])
+                    window = re.sub(r"CVSS\s*v?\d(?:\.\d)?\s*\d+(?:\.\d)?", " ", window)
+                    fixed += re.findall(r"(?<![\d.-])\d+\.\d+\.\d+(?:\.\d+)?(?![\d.])", window)
+            fixed = list(dict.fromkeys(fixed))
+            key = fallback_key or product_key(source)
+            if fixed or key:
+                record["products"].append({"key": key, "label": KNOWN_PRODUCTS.get(key, ("",))[0], "cves": cves,
+                                           "rows": [{"label": "", "affected": "", "fixed": f} for f in fixed]})
+    # References: URLs may wrap and table cells are vertically centred, so pair each URL with the
+    # nearest line that names a CVE (same line first, then up to two lines away).
+    ref_lines = lines[s3:] if s3 < len(lines) else lines
+    urls, cve_lines = [], []
+    for i, line in enumerate(ref_lines):
+        for url in re.findall(r"https?://[^\s<>\"']+", line):
+            urls.append([i, url.rstrip(".,)")])
+        if CVE_RE.search(line):
+            cve_lines.append((i, list(dict.fromkeys(CVE_RE.findall(re.sub(r"https?://\S+", " ", line)) or CVE_RE.findall(line))),
+                              "://" in line))
+        tail = split_columns(line)[-1][1] if split_columns(line) else ""
+        if urls and urls[-1][1].endswith("/") and urls[-1][0] < i <= urls[-1][0] + 2 \
+                and re.fullmatch(r"[\w.\-?=&%#]+(?:/[\w.\-?=&%#]*)*", tail) and not CVE_RE.search(tail) and not tail.isdigit():
+            urls[-1][1] += tail
+    for i, url in urls:
+        # Same line wins; otherwise prefer CVE rows that do not already carry their own URL.
+        near = sorted(((abs(j - i), has_url and j != i, c) for j, c, has_url in cve_lines if abs(j - i) <= 2),
+                      key=lambda x: (x[0] != 0, x[1], x[0]))
+        near = [(d, c) for d, _, c in near]
+        record["references"].append({"cves": near[0][1] if near else [], "url": url})
+    # Action items: "조치 방안" bullets and administrative "조치사항".
+    for i, line in enumerate(lines):
+        s = re.sub(r"\s+", " ", line).strip(" •·-")
+        if re.search(r"조치\s*방안\s*[:：]", s) or re.search(r"(통보|신고|보고)\s*바랍니다", s):
+            item = re.sub(r"^.*?조치\s*방안\s*[:：]\s*", "", s)
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if nxt and not nxt.startswith(("•", "❸", "➌")) and not item.endswith(("다.", "다", "요.")):
+                item += " " + re.sub(r"\s+", " ", nxt)
+            record["actions"].append({"text": item, "done": False})
+    record["warnings"] = check_consistency(record)
+    return record
+
+
+def check_consistency(record):
+    warnings = []
+    title_count = re.search(r"(\d+)\s*건", record.get("title", ""))
+    file_count = re.search(r"(\d+)\s*건", record.get("source_name", ""))
+    cves = len(record.get("cves", []))
+    if title_count and int(title_count.group(1)) != cves:
+        warnings.append({"level": "warning", "message": f"제목은 {title_count.group(1)}건이지만 CVE는 {cves}개입니다."})
+    if file_count and title_count and file_count.group(1) != title_count.group(1):
+        warnings.append({"level": "warning",
+                         "message": f"파일명은 {file_count.group(1)}건, 본문 제목은 {title_count.group(1)}건으로 다릅니다."})
+    for word, name in typo_hints(record.get("text", "")):
+        warnings.append({"level": "warning", "message": f"제품명 오타 의심: '{word}' → '{name}'인지 확인하세요."})
+    covered = {c for p in record.get("products", []) for c in p.get("cves", [])}
+    missing = [c for c in record.get("cves", []) if c not in covered]
+    if missing:
+        warnings.append({"level": "warning", "message": "제품·버전 정보를 찾지 못한 CVE: " + ", ".join(missing)})
+    for p in record.get("products", []):
+        if not p.get("key"):
+            warnings.append({"level": "warning", "message": f"제품을 식별하지 못했습니다: '{p.get('label') or '이름 없음'}' — 제품을 지정하세요."})
+        for r in p.get("rows", []):
+            for issue in row_issues(r):
+                warnings.append({"level": "warning", "message": f"{p.get('label') or p.get('key')} {r.get('affected') or ''}: {issue}"})
+        if p.get("rows") and all(not r.get("affected") for r in p["rows"]):
+            warnings.append({"level": "info", "message": f"{p.get('label') or p.get('key')}: 영향 버전 없이 수정 버전만 있습니다. 이전 계열은 영향받는 것으로 추정합니다."})
+    return warnings
+
+
+def row_fixed(row):
+    return [v for v in re.findall(VERSION_TOKEN, str(row.get("fixed", "")))]
+
+
+def row_issues(row):
+    issues = []
+    fixed = row_fixed(row)
+    if len(fixed) > 1 and row.get("affected"):
+        issues.append(f"패치 버전이 여러 개입니다({', '.join(fixed)}). 사용하는 하위 계열에 맞는 버전을 확인하세요.")
+    if not fixed:
+        issues.append("패치 버전이 없습니다.")
+        return issues
+    scope, _ = parse_scope(row.get("affected", ""), fixed, row.get("label", ""))
+    f = min(fixed, key=vparts)
+    le_tokens = [v for v, o in VER_EXPR_RE.findall(row.get("affected", "")) if o == "이하"]
+    branch_le = bool(le_tokens) and scope["hi"] not in le_tokens  # "9.16 이하" = whole 9.16 line
+    explicit_hi = "미만" in row.get("affected", "") or (bool(le_tokens) and not branch_le)
+    if explicit_hi and scope["hi"] and in_scope(f, scope) and (scope["lo"] is None or vcmp(f, scope["lo"]) > 0):
+        issues.append(f"패치 버전 {f}이(가) 영향 범위({scope_text(scope)}) 안에 있습니다. 권고문 표 오류 가능성이 있습니다.")
+    elif scope["hi"] and not scope["hi_inc"] and re.search(r"미만", row.get("affected", "")) and vcmp(f, scope["hi"]) > 0:
+        issues.append(f"영향 상한({scope['hi']} 미만)과 패치 버전({f})이 맞지 않습니다. 원문을 확인하세요.")
+    return issues
+
+
+# ---------------------------------------------------------------- matching
+
+def assess(advisory, assets):
+    """Compare confirmed advisory products with assets. Returns result rows."""
+    results = []
+    for product in advisory.get("products", []):
+        key = product.get("key")
+        if not key:
+            continue
+        rows = []
+        for r in product.get("rows", []):
+            fixed = row_fixed(r)
+            scope, notes = parse_scope(r.get("affected", ""), fixed, r.get("label", ""))
+            rows.append({"row": r, "fixed": fixed, "scope": scope, "notes": notes, "issues": row_issues(r)})
+        for asset in assets:
+            if asset.get("key") != key:
+                continue
+            version = upstream_version(asset.get("version"))
+            res = {"asset_id": asset["id"], "asset": asset.get("name", ""), "location": asset.get("location", ""),
+                   "product": key, "product_label": product.get("label") or KNOWN_PRODUCTS.get(key, (key,))[0],
+                   "cves": product.get("cves", []), "version": asset.get("version", ""), "source": asset.get("source"),
+                   "distro": bool(asset.get("distro")), "target": "", "status": "review", "reason": ""}
+            if not version:
+                res["reason"] = "자산 버전을 알 수 없습니다."
+                results.append(res)
+                continue
+            match = next((x for x in rows if in_scope(version, x["scope"])), None)
+            if match:
+                fx = match["fixed"]
+                res["target"] = ", ".join(fx)
+                if match["issues"]:
+                    res["status"], res["reason"] = "review", "권고문 표에 모순이 있어 자동 판정하지 않습니다: " + match["issues"][0]
+                elif not fx:
+                    res["status"], res["reason"] = "affected", f"영향 범위({scope_text(match['scope'])})에 해당하며 패치 버전 정보가 없습니다."
+                elif vcmp(version, min(fx, key=vparts)) < 0:
+                    res["status"], res["reason"] = "affected", f"{version}은(는) 영향 범위({scope_text(match['scope'])})이며 패치 버전 {res['target']} 미만입니다."
+                elif vcmp(version, max(fx, key=vparts)) >= 0:
+                    res["status"], res["reason"] = "patched", f"{version} ≥ 패치 버전 {res['target']}"
+                else:
+                    res["status"], res["reason"] = "review", f"패치 버전이 여러 개({res['target']})여서 하위 계열 확인이 필요합니다."
+            else:
+                all_fixed = [f for x in rows for f in x["fixed"]]
+                his = [x["scope"]["hi"] for x in rows if x["scope"]["hi"]] + all_fixed
+                los = [x["scope"]["lo"] for x in rows if x["scope"]["lo"]]
+                same_line = [f for x in rows for f in x["fixed"] if ncomponents(f) >= 2
+                             and prefix(version, ncomponents(f) - 1) == prefix(f, ncomponents(f) - 1)]
+                if same_line and all(vcmp(version, f) >= 0 for f in same_line):
+                    res["status"], res["target"] = "patched", ", ".join(same_line)
+                    res["reason"] = f"{version} ≥ 같은 계열 패치 버전 {res['target']}"
+                elif his and all(vcmp(version, h) >= 0 for h in his):
+                    res["status"], res["reason"] = "not_affected", f"{version}은(는) 권고문의 모든 영향 범위·패치 버전보다 높습니다."
+                elif los and all(vcmp(version, lo) < 0 for lo in los) and not any(x["scope"]["lo"] is None for x in rows):
+                    res["status"] = "affected"
+                    res["target"] = max(all_fixed, key=vparts) if all_fixed else ""
+                    res["reason"] = (f"{version}은(는) 권고문에 수정 버전이 없는 이전 계열입니다. 지원 종료 계열일 수 있으므로 "
+                                     f"지원 계열의 최신 버전({res['target'] or '공급사 확인'})으로 업데이트가 필요합니다.")
+                else:
+                    res["status"], res["reason"] = "review", f"{version}이(가) 권고문 표의 어느 계열에도 해당하지 않습니다."
+            if res["distro"] and res["status"] == "affected":
+                res["status"] = "review"
+                res["reason"] += " 단, 배포판 패키지는 버전 번호를 올리지 않고 보안 수정을 반영(backport)할 수 있어 배포판 보안 공지 확인이 필요합니다."
+            res["plan"] = action_plan(res, asset, advisory)
+            results.append(res)
+    order = {"affected": 0, "review": 1, "patched": 2, "not_affected": 3}
+    return sorted(results, key=lambda r: (order[r["status"]], r["product"], r["asset"]))
+
+
+def action_plan(res, asset, advisory):
+    """Suggested, human-executed steps. Sentinel never runs them."""
+    if res["status"] in ("patched", "not_affected"):
+        return []
+    target = res["target"] or "공급사가 안내하는 최신 보안 버전"
+    detail = asset.get("detail") or {}
+    cves = res["cves"][:3]
+    steps = []
+    if asset.get("source") == "docker":
+        image, container = detail.get("image", ""), detail.get("container", "")
+        steps += [f"새 이미지 받기: docker pull {image}",
+                  f"이미지 버전이 {target} 이상인지 확인: docker image inspect {image} --format '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}'",
+                  "데이터 백업" + (f": docker exec {container} pg_dumpall -U <DB 사용자> | gzip > backup.sql.gz"
+                                  if res["product"] == "postgresql" else ": 컨테이너 볼륨과 설정을 백업"),
+                  (f"컨테이너 교체: cd {detail['compose_dir']} && docker compose up -d --no-deps {detail['compose_service']}"
+                   if detail.get("compose_dir") and detail.get("compose_service") else
+                   f"컨테이너를 새 이미지로 다시 생성: {container}"),
+                  "이미지 태그가 특정 이전 버전으로 고정되어 있으면 compose 파일의 태그를 패치 버전으로 바꾸세요.",
+                  "교체 후 Sentinel에서 [다시 판정]으로 버전을 재확인"]
+    elif asset.get("source") == "local" and asset.get("distro"):
+        pkg = detail.get("package", "")
+        steps += ["배포판 보안 공지에서 이 CVE의 수정 패키지 버전 확인: " +
+                  " · ".join(f"https://ubuntu.com/security/{c} / https://security-tracker.debian.org/tracker/{c}" for c in cves)]
+        if res["product"] == "linux-kernel":
+            steps += ["커널 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade 'linux-image-*' 'linux-modules-*'",
+                      "재부팅 일정 수립 후 sudo reboot (재부팅 전에는 이전 커널이 계속 사용됩니다)",
+                      "재부팅 후 uname -r로 커널 버전 확인"]
+        elif pkg:
+            steps += [f"패키지 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade {pkg}",
+                      f"설치 버전 확인: dpkg-query -W {pkg}"]
+        steps.append("업데이트 후 Sentinel에서 [다시 판정]")
+    elif asset.get("source") == "local":
+        steps += [f"공식 배포처에서 {target} 이상 설치", "설치 후 Sentinel에서 [다시 판정]"]
+    else:
+        steps += [f"공급사 보안 업데이트 적용: {target} 이상",
+                  "업데이트 전 설정 백업과 점검 시간(서비스 중단) 확보",
+                  "적용 후 자산 목록의 버전을 갱신하고 [다시 판정]"]
+    refs = [r["url"] for r in advisory.get("references", []) if not r["cves"] or set(r["cves"]) & set(res["cves"])]
+    if refs:
+        steps.append("참고: " + " ".join(refs[:3]))
+    return steps
+
+
+def summarize(results, statuses):
+    counts = {k: 0 for k in STATUS_LABELS}
+    for r in results:
+        counts[r["status"]] += 1
+    done = sum(1 for r in results if r["status"] in ("affected", "review")
+               and (statuses.get(result_key(r)) or {}).get("status") in ("done", "exception"))
+    open_items = counts["affected"] + counts["review"] - done
+    return {**counts, "done": done, "open": max(open_items, 0)}
+
+
+def result_key(r):
+    return f"{r['asset_id']}|{r['product']}"
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()

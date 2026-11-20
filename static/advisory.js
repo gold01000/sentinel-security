@@ -1,0 +1,178 @@
+'use strict';
+/* Security advisory response view. Relies on $, api, toast, escapeHTML and state from app.js. */
+
+const adv = {list: [], products: {}, resultLabels: {}, actionLabels: {}, pdf: false, current: null, assets: null, busy: false, loaded: false};
+const resultBadge = {affected: 'high', review: 'medium', patched: 'ready', not_affected: 'info'};
+const safeUrl = (u) => /^https?:\/\//i.test(String(u || '')) ? String(u) : '#';
+
+async function advisoryOpen() {
+  try {
+    const [data, assetData] = await Promise.all([api('/api/advisories'), api('/api/assets')]);
+    Object.assign(adv, {list: data.advisories, products: data.products, resultLabels: data.result_labels,
+      actionLabels: data.action_labels, pdf: data.pdf, assets: assetData, loaded: true});
+    $('adv-pdf-hint').textContent = adv.pdf ? 'PDF(텍스트 PDF)·TXT, 최대 20 MB' : 'PDF 추출 도구(pdftotext)가 없어 TXT 또는 붙여 넣기만 지원합니다.';
+    renderAdvList(); renderAssets(); fillProductSelect($('asset-key'), '');
+    if (adv.current) await selectAdvisory(adv.current.id); else renderAdvDetail();
+  } catch (e) { toast(e.message, true); }
+}
+
+function productOptions(selected) {
+  const keys = Object.keys(adv.products);
+  if (selected && !keys.includes(selected)) keys.unshift(selected);
+  return `<option value="">제품 선택</option>` + keys.map((k) => `<option value="${escapeHTML(k)}"${k === selected ? ' selected' : ''}>${escapeHTML(adv.products[k] || k)}</option>`).join('');
+}
+function fillProductSelect(el, selected) { el.innerHTML = productOptions(selected); }
+
+function renderAdvList() {
+  const box = $('adv-list');
+  if (!adv.list.length) { box.innerHTML = '<p class="folder-empty">등록한 권고문이 없습니다.</p>'; return; }
+  box.innerHTML = adv.list.map((a) => {
+    const s = a.summary;
+    const status = !a.confirmed ? '<span class="badge medium">확인 필요</span>' : !s ? '<span class="badge info">판정 전</span>'
+      : s.open ? `<span class="badge high">미조치 ${s.open}</span>` : '<span class="badge ready">조치 완료</span>';
+    return `<button class="adv-item${adv.current && adv.current.id === a.id ? ' selected' : ''}" data-adv-id="${escapeHTML(a.id)}"><div><strong>${escapeHTML(a.title)}</strong><small>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves}개${a.warnings ? ` · 경고 ${a.warnings}` : ''}</small></div>${status}</button>`;
+  }).join('');
+}
+
+function renderAssets() {
+  const data = adv.assets || {assets: []};
+  const list = data.assets || [];
+  const auto = list.filter((a) => a.source !== 'manual').length;
+  $('asset-summary').textContent = `자동 수집 ${auto}개 · 수동 등록 ${list.length - auto}개` + (data.collected_at ? ` · 마지막 수집 ${new Date(data.collected_at).toLocaleString('ko-KR')}` : ' · 아직 수집하지 않음');
+  $('asset-notes').innerHTML = (data.collect_notes || []).map((n) => `<p>${escapeHTML(n)}</p>`).join('');
+  $('asset-table').innerHTML = list.length ? `<table class="result-table adv-table adv-assets"><thead><tr><th>제품 · 위치</th><th>버전</th><th></th></tr></thead><tbody>` + list.map((a) =>
+    `<tr><td class="adv-wrap"><strong>${escapeHTML(adv.products[a.key] || a.key)}</strong>${a.name && a.name !== (adv.products[a.key] || a.key) ? ` · ${escapeHTML(a.name)}` : ''}<small>${escapeHTML(a.location)}</small></td><td class="adv-wrap">${escapeHTML(a.version)}${a.distro ? '<small>배포판 패키지</small>' : ''}</td><td>${a.source === 'manual' ? `<button class="icon-button adv-x" data-asset-delete="${escapeHTML(a.id)}" aria-label="자산 삭제" title="삭제">×</button>` : ''}</td></tr>`).join('') + '</tbody></table>' : '<p class="folder-empty">자산이 없습니다. 수집하거나 직접 등록하세요.</p>';
+}
+
+async function selectAdvisory(id) {
+  adv.current = await api(`/api/advisories/${encodeURIComponent(id)}`);
+  renderAdvList(); renderAdvDetail();
+}
+
+function productEditor(p, pi) {
+  const rows = (p.rows || []).map((r, ri) => `<tr><td><input data-f="label" data-pi="${pi}" data-ri="${ri}" value="${escapeHTML(r.label)}" placeholder="계열·모델"></td><td><input data-f="affected" data-pi="${pi}" data-ri="${ri}" value="${escapeHTML(r.affected)}" placeholder="예: 16.16 미만"></td><td><input data-f="fixed" data-pi="${pi}" data-ri="${ri}" value="${escapeHTML(r.fixed)}" placeholder="예: 16.16"></td><td><button class="icon-button adv-x" data-row-remove="${pi}:${ri}" aria-label="행 삭제" title="행 삭제">×</button></td></tr>`).join('');
+  return `<div class="adv-product"><div class="adv-product-head"><select data-f="key" data-pi="${pi}">${productOptions(p.key)}</select><input data-f="plabel" data-pi="${pi}" value="${escapeHTML(p.label)}" placeholder="표시 이름"><input data-f="cves" data-pi="${pi}" value="${escapeHTML((p.cves || []).join(', '))}" placeholder="CVE (쉼표 구분)"><button class="text-button" data-product-remove="${pi}">제품 삭제</button></div>
+  <div class="result-table-wrap"><table class="result-table adv-table adv-edit"><thead><tr><th>계열</th><th>영향받는 버전</th><th>패치 버전</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="table-empty">버전 행이 없습니다.</td></tr>'}</tbody></table></div><button class="text-button" data-row-add="${pi}">+ 버전 행 추가</button></div>`;
+}
+
+function resultRows(a) {
+  const results = (a.assessment && a.assessment.results) || [];
+  if (!results.length) return '<p class="folder-empty">이 권고문의 제품과 일치하는 자산이 없습니다. 다른 서버·장비는 자산에 직접 등록하세요.</p>';
+  return `<div class="result-table-wrap"><table class="result-table adv-table"><thead><tr><th>판정</th><th>제품 · 자산 · 버전</th><th>근거</th><th>조치</th></tr></thead><tbody>` + results.map((r) => {
+    const key = `${r.asset_id}|${r.product}`;
+    const st = (a.statuses || {})[key] || {};
+    const actionable = ['affected', 'review'].includes(r.status);
+    const options = Object.entries(adv.actionLabels).filter(([k]) => k !== 'verified').map(([k, v]) => `<option value="${k}"${(st.status || 'todo') === k ? ' selected' : ''}>${escapeHTML(v)}</option>`).join('');
+    const plan = (r.plan || []).length ? `<details class="adv-plan"><summary>조치 계획 ${r.plan.length}단계</summary><ol>${r.plan.map((s) => `<li>${escapeHTML(s)}</li>`).join('')}</ol><p class="field-hint">Sentinel은 명령을 실행하지 않습니다. 검토 후 직접 적용하세요.</p></details>` : '';
+    const action = st.status === 'verified' ? `<span class="badge ready">재판정 확인</span><small>${escapeHTML(st.note || '')}</small>`
+      : actionable ? `<select data-status-key="${escapeHTML(key)}">${options}</select><input data-note-key="${escapeHTML(key)}" value="${escapeHTML(st.note || '')}" placeholder="메모·예외 사유"><button class="button secondary adv-small" data-status-save="${escapeHTML(key)}">저장</button>` : '<small>조치 불필요</small>';
+    return `<tr><td><span class="badge ${resultBadge[r.status]}">${escapeHTML(adv.resultLabels[r.status])}</span></td><td class="adv-wrap"><strong>${escapeHTML(r.product_label)}</strong><small>${escapeHTML(r.location)}</small><small class="adv-ver">${escapeHTML(r.version)} → ${escapeHTML(r.target || '-')}</small></td><td class="adv-wrap adv-reason">${escapeHTML(r.reason)}${plan}</td><td class="adv-action">${action}</td></tr>`;
+  }).join('') + '</tbody></table></div>';
+}
+
+function renderAdvDetail() {
+  const box = $('adv-detail');
+  const a = adv.current;
+  if (!a) { box.innerHTML = '<div class="empty-results"><div class="empty-icon">▤</div><h3>권고문을 등록하거나 선택하세요</h3><p>KISA·NCSC 보안권고문 PDF에서 CVE, 제품, 영향·패치 버전을 추출하고<br>이 서버와 등록한 자산에 해당하는지 판정합니다.</p></div>'; return; }
+  const sev = Object.entries(a.severity || {}).slice(0, 6).map(([c, s]) => `<span class="check-chip">${escapeHTML(c)} · ${escapeHTML(s)}</span>`).join('');
+  const warnings = (a.warnings || []).map((w) => `<li class="${w.level}">${escapeHTML(w.message)}</li>`).join('');
+  const s = a.assessment && a.assessment.summary;
+  const refs = (a.references || []).map((r) => `<li><a href="${escapeHTML(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer">${escapeHTML(r.url)}</a>${r.cves.length ? ` <small>${escapeHTML(r.cves.join(', '))}</small>` : ''}</li>`).join('');
+  const actions = (a.actions || []).map((x, i) => `<label class="checkbox-line"><input type="checkbox" data-action-index="${i}"${x.done ? ' checked' : ''}><span>${escapeHTML(x.text)}</span></label>`).join('');
+  const editorHTML = `<section class="adv-section"><div class="adv-section-head"><span class="section-number">03</span><h2>추출 결과 확인</h2><span class="subtle-label">${a.confirmed ? '확인 완료' : '사람 확인 필요'}</span></div>
+  <p class="field-hint">자동 추출은 틀릴 수 있습니다. 원문과 대조해 제품·영향 버전·패치 버전을 고친 뒤 확인 완료를 저장하세요. 영향 버전 예: <code>19.2.0 이상, 19.2.8 미만</code> · <code>16.16 미만</code> · <code>9.18</code>(계열) · <code>9.16 이하</code></p>
+  <div id="adv-products">${(a.products || []).map(productEditor).join('') || '<p class="folder-empty">추출된 제품이 없습니다. 제품을 추가하세요.</p>'}</div>
+  <div class="adv-buttons"><button class="button secondary" id="adv-add-product">+ 제품 추가</button><label class="checkbox-line"><input type="checkbox" id="adv-confirmed"${a.confirmed ? ' checked' : ''}><span>원문과 대조해 확인했습니다</span></label><button class="button primary" id="adv-save">저장</button></div></section>`;
+  const judgeHTML = `<section class="adv-section"><div class="adv-section-head"><span class="section-number">04</span><h2>판정과 조치</h2>${s ? `<span class="subtle-label">${escapeHTML(new Date(a.assessment.assessed_at).toLocaleString('ko-KR'))}</span>` : ''}</div>
+  <div class="adv-buttons"><button class="button primary" id="adv-assess"${a.confirmed ? '' : ' disabled'}>이 서버·Docker 다시 수집 후 판정</button><button class="button secondary" id="adv-assess-only"${a.confirmed ? '' : ' disabled'}>등록 자산으로만 판정</button></div>
+  ${s ? `<div class="adv-summary"><span class="badge high">해당 ${s.affected}</span><span class="badge medium">확인 필요 ${s.review}</span><span class="badge ready">패치됨 ${s.patched}</span><span class="badge info">해당 없음 ${s.not_affected}</span><span>미조치 <strong>${s.open}</strong> · 조치 완료·예외 ${s.done}</span></div>${resultRows(a)}` : `<p class="field-hint">${a.confirmed ? '판정을 실행하세요.' : '추출 결과를 확인한 뒤 판정할 수 있습니다.'}</p>`}
+  ${a.assessment && (a.assessment.collect_notes || []).length ? `<div class="result-warning">${a.assessment.collect_notes.map(escapeHTML).join('<br>')}</div>` : ''}</section>`;
+  box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▤</div><div><h3>${escapeHTML(a.title)}</h3><p>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves.length}개 · ${escapeHTML(a.source_name || '')}</p></div><div class="result-actions"><a class="button secondary" href="/api/advisories/${encodeURIComponent(a.id)}/report.csv">이행 현황 CSV</a><button class="button danger" id="adv-delete">삭제</button></div></div>
+  ${sev ? `<div class="check-grid">${sev}</div>` : ''}
+  ${warnings ? `<div class="result-warning"><strong>권고문 확인 필요</strong><ul class="adv-warnings">${warnings}</ul></div>` : ''}
+  ${a.confirmed ? judgeHTML + `<details class="api-details adv-collapsed"><summary>03 추출 결과 (확인 완료) <span>수정하려면 펼치기</span></summary>${editorHTML}</details>` : editorHTML + judgeHTML}
+  ${actions ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">05</span><h2>권고문 조치사항</h2></div>${actions}</section>` : ''}
+  ${refs ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">06</span><h2>참고 자료</h2></div><ul class="adv-refs">${refs}</ul></section>` : ''}
+  <details class="api-details adv-text"><summary>추출한 원문 보기 <span>배포 추적 워터마크 제거</span></summary><pre>${escapeHTML(a.text || '')}</pre></details>`;
+}
+
+function readProducts() {
+  const products = JSON.parse(JSON.stringify(adv.current.products || []));
+  document.querySelectorAll('#adv-products [data-pi]').forEach((el) => {
+    const p = products[+el.dataset.pi];
+    if (!p) return;
+    const f = el.dataset.f;
+    if (f === 'key') p.key = el.value;
+    else if (f === 'plabel') p.label = el.value;
+    else if (f === 'cves') p.cves = el.value.split(/[\s,]+/).map((x) => x.trim().toUpperCase()).filter(Boolean);
+    else if (el.dataset.ri !== undefined) p.rows[+el.dataset.ri][f] = el.value;
+  });
+  return products;
+}
+
+async function advRun(fn) {
+  if (adv.busy) return;
+  adv.busy = true;
+  try { await fn(); } catch (e) { toast(e.message, true); } finally { adv.busy = false; }
+}
+
+async function uploadAdvisory(file) {
+  if (file.size > 20 * 1024 * 1024) return toast('권고문 파일은 최대 20 MB입니다.', true);
+  $('adv-upload-status').textContent = `${file.name} 분석 중…`;
+  const data = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1] || ''); r.onerror = () => reject(new Error('파일을 읽지 못했습니다.')); r.readAsDataURL(file); });
+  const created = await api('/api/advisories', {name: file.name, data});
+  $('adv-upload-status').textContent = `${file.name} 등록 완료 · 추출 결과를 확인하세요.`;
+  adv.current = created; await advisoryOpen();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const view = $('advisory-view');
+  if (!view) return;
+  $('adv-file').addEventListener('change', (e) => advRun(async () => { const f = e.target.files[0]; e.target.value = ''; if (f) await uploadAdvisory(f); }));
+  $('adv-paste-submit').addEventListener('click', () => advRun(async () => {
+    const text = $('adv-paste').value.trim();
+    if (!text) return toast('권고문 본문을 붙여 넣으세요.', true);
+    adv.current = await api('/api/advisories', {name: '붙여 넣은 권고문', text});
+    $('adv-paste').value = ''; await advisoryOpen();
+  }));
+  $('asset-collect').addEventListener('click', () => advRun(async () => { $('asset-summary').textContent = '수집 중…'; adv.assets = await api('/api/assets/collect', {}); renderAssets(); toast('이 서버와 Docker 자산을 수집했습니다.'); }));
+  $('asset-add').addEventListener('click', () => advRun(async () => {
+    adv.assets = await api('/api/assets', {assets: [{name: $('asset-name').value, key: $('asset-key').value, version: $('asset-version').value, location: $('asset-location').value, distro: $('asset-distro').checked}]});
+    ['asset-name', 'asset-version', 'asset-location'].forEach((id) => { $(id).value = ''; }); renderAssets(); toast('자산을 등록했습니다.');
+  }));
+  $('asset-import').addEventListener('click', () => advRun(async () => { adv.assets = await api('/api/assets/import', {csv: $('asset-csv').value}); $('asset-csv').value = ''; renderAssets(); toast('CSV 자산을 가져왔습니다.'); }));
+  view.addEventListener('click', (e) => {
+    const t = e.target;
+    const item = t.closest('[data-adv-id]');
+    if (item) return advRun(() => selectAdvisory(item.dataset.advId));
+    const del = t.closest('[data-asset-delete]');
+    if (del) return advRun(async () => { adv.assets = await api('/api/assets/delete', {id: del.dataset.assetDelete}); renderAssets(); });
+    if (!adv.current) return;
+    if (t.closest('[data-row-add]')) { const p = readProducts(); p[+t.closest('[data-row-add]').dataset.rowAdd].rows.push({label: '', affected: '', fixed: ''}); adv.current.products = p; return renderAdvDetail(); }
+    if (t.closest('[data-row-remove]')) { const [pi, ri] = t.closest('[data-row-remove]').dataset.rowRemove.split(':').map(Number); const p = readProducts(); p[pi].rows.splice(ri, 1); adv.current.products = p; return renderAdvDetail(); }
+    if (t.closest('[data-product-remove]')) { const p = readProducts(); p.splice(+t.closest('[data-product-remove]').dataset.productRemove, 1); adv.current.products = p; return renderAdvDetail(); }
+    if (t.id === 'adv-add-product') { const p = readProducts(); p.push({key: '', label: '', cves: adv.current.cves.slice(0, 1), rows: [{label: '', affected: '', fixed: ''}]}); adv.current.products = p; return renderAdvDetail(); }
+    if (t.id === 'adv-save') return advRun(async () => { adv.current = await api(`/api/advisories/${encodeURIComponent(adv.current.id)}`, {products: readProducts(), confirmed: $('adv-confirmed').checked}); await advisoryOpen(); toast('저장했습니다.'); });
+    if (t.id === 'adv-assess' || t.id === 'adv-assess-only') return advRun(async () => { t.disabled = true; t.textContent = '판정 중…'; adv.current = await api(`/api/advisories/${encodeURIComponent(adv.current.id)}/assess`, {collect: t.id === 'adv-assess'}); await advisoryOpen(); toast('판정을 완료했습니다.'); });
+    if (t.id === 'adv-delete') return advRun(async () => {
+      if (t.dataset.confirm !== '1') { t.dataset.confirm = '1'; t.textContent = '한 번 더 누르면 삭제'; return; }
+      await api(`/api/advisories/${encodeURIComponent(adv.current.id)}/delete`, {}); adv.current = null; await advisoryOpen(); toast('권고문을 삭제했습니다.');
+    });
+    const save = t.closest('[data-status-save]');
+    if (save) return advRun(async () => {
+      const key = save.dataset.statusSave;
+      const status = view.querySelector(`[data-status-key="${CSS.escape(key)}"]`).value;
+      const note = view.querySelector(`[data-note-key="${CSS.escape(key)}"]`).value;
+      adv.current = await api(`/api/advisories/${encodeURIComponent(adv.current.id)}/status`, {key, status, note});
+      await advisoryOpen(); toast('조치 상태를 저장했습니다.');
+    });
+  });
+  view.addEventListener('change', (e) => {
+    const box = e.target.closest('[data-action-index]');
+    if (box && adv.current) advRun(async () => {
+      const acts = [...view.querySelectorAll('[data-action-index]')].map((x) => x.checked);
+      adv.current = await api(`/api/advisories/${encodeURIComponent(adv.current.id)}`, {actions: acts});
+      renderAdvList();
+    });
+  });
+});

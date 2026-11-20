@@ -72,7 +72,7 @@ function markdownToHTML(value) {
 }
 
 const ACTIVE = new Set(['queued', 'running', 'analyzing']);
-const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', settings:'설정'};
+const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', advisory:'보안권고 대응', settings:'설정'};
 const checkCoverage = {
   'implementing-semgrep-for-custom-sast-rules': ['SQL 문자열 보간', 'shell=True 명령 실행', 'JWT 서명 검증 비활성화', 'TLS 인증서 검증 비활성화', 'eval 동적 코드 실행', 'HTML 직접 삽입', 'React raw HTML 삽입', 'Node TLS 검증 비활성화'],
   'implementing-secret-scanning-with-gitleaks': ['API 키·토큰·비밀번호 패턴', '개인키와 인증서 비밀정보', '현재 소스 파일', '선택 시 Git 커밋 이력'],
@@ -155,8 +155,15 @@ function setView(view) {
     if (el.getAttribute('role') === 'tab') el.setAttribute('aria-selected', String(el.dataset.view === view));
   });
   $('breadcrumb-title').textContent = labels[view];
-  $('scan-workspace').classList.toggle('hidden', view === 'settings');
+  $('scan-workspace').classList.toggle('hidden', ['settings','advisory'].includes(view));
   $('settings-view').classList.toggle('hidden', view !== 'settings');
+  $('advisory-view').classList.toggle('hidden', view !== 'advisory');
+  if (view === 'advisory') {
+    $('page-title').textContent = '보안권고, 받은 날 바로 대응하세요.';
+    $('page-description').textContent = '권고문에서 영향 버전을 추출해 이 서버와 등록 자산에 해당하는지 판정하고, 조치 계획과 이행 현황을 관리합니다.';
+    advisoryOpen();
+    return;
+  }
   $('page-title').textContent = view === 'settings' ? '내 환경에 맞게 연결하세요.' : '앱의 보안을 한 단계 먼저.';
   $('page-description').textContent = view === 'settings' ? 'Open WebUI, LLM 모델과 기본 점검 대상을 한곳에서 관리합니다.' : '코드부터 실행 중인 서비스까지, 근거를 바탕으로 보안 위험을 확인하세요.';
   if (view === 'settings') { fillSettings(); renderEngines(); return; }

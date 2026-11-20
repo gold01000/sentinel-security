@@ -15,6 +15,8 @@ from .jobs import Manager
 from .network import validate_url
 from .scanning import tool_status
 from .storage import ROOT, DATA, LOCK, prepare, load_settings, public_settings, atomic_json, upload_zip, upload_folder, resolve_source
+from . import advisory_service, assets
+from .advisories import KNOWN_PRODUCTS, STATUS_LABELS
 
 
 def merge_settings(body, current):
@@ -104,7 +106,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.reply(200, {"status": "ok"})
             if not path.startswith("/api/"):
-                static = {"/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css", "/ministry-logo.jpg": "ministry-logo.jpg"}
+                static = {"/": "index.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/styles.css": "styles.css", "/ministry-logo.jpg": "ministry-logo.jpg"}
                 if path not in static:
                     return self.reply(404, {"error": "파일을 찾을 수 없습니다."})
                 f = ROOT / "static" / static[path]
@@ -122,6 +124,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, browse_source(query.get("path", [""])[0]))
             if path == "/api/jobs":
                 return self.reply(200, self.server.manager.list())
+            if path == "/api/advisories":
+                return self.reply(200, {"advisories": advisory_service.list_all(),
+                                        "products": {k: v[0] for k, v in KNOWN_PRODUCTS.items()},
+                                        "result_labels": STATUS_LABELS, "action_labels": advisory_service.ACTION_STATUSES,
+                                        "pdf": advisory_service.pdf_available()})
+            if path == "/api/assets":
+                return self.reply(200, assets.load())
+            if path.startswith("/api/advisories/"):
+                rest = path[len("/api/advisories/"):].split("/")
+                if len(rest) == 1:
+                    return self.reply(200, advisory_service.load(rest[0]))
+                if len(rest) == 2 and rest[1] == "report.csv":
+                    advisory_service.path_for(rest[0])
+                    return self.reply(200, advisory_service.report_csv(rest[0]), "text/csv; charset=utf-8",
+                                      {"Content-Disposition": f'attachment; filename="advisory-{rest[0]}.csv"'})
             if path.startswith("/api/jobs/"):
                 rest = path[len("/api/jobs/"):].split("/")
                 job = self.server.manager.get(rest[0])
@@ -132,8 +149,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "API를 찾을 수 없습니다."})
         except PermissionError as e:
             self.reply(403, {"error": str(e)})
-        except KeyError:
-            self.reply(404, {"error": "점검 작업을 찾을 수 없습니다."})
+        except KeyError as e:
+            self.reply(404, {"error": e.args[0] if e.args and isinstance(e.args[0], str) and "찾을 수 없습니다" in e.args[0]
+                             else "점검 작업을 찾을 수 없습니다."})
         except (ValueError, OSError) as e:
             self.reply(400, {"error": str(e)[:500]})
         except Exception:
@@ -175,14 +193,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(201, upload_zip(body.get("data")))
             if path == "/api/jobs":
                 return self.reply(201, self.server.manager.create(body, load_settings()))
+            if path == "/api/advisories":
+                return self.reply(201, advisory_service.create(body))
+            if path.startswith("/api/advisories/"):
+                rest = path[len("/api/advisories/"):].split("/")
+                if len(rest) == 1:
+                    return self.reply(200, advisory_service.update(rest[0], body))
+                action = rest[1] if len(rest) == 2 else ""
+                if action == "assess":
+                    return self.reply(200, advisory_service.assess(rest[0], body.get("collect", True) is not False))
+                if action == "status":
+                    return self.reply(200, advisory_service.set_status(rest[0], body))
+                if action == "delete":
+                    return self.reply(200, advisory_service.delete(rest[0]))
+            if path == "/api/assets/collect":
+                return self.reply(200, assets.collect())
+            if path == "/api/assets":
+                return self.reply(201, assets.add_manual(body.get("assets")))
+            if path == "/api/assets/import":
+                return self.reply(201, assets.import_csv(body.get("csv")))
+            if path == "/api/assets/delete":
+                return self.reply(200, assets.delete(str(body.get("id", ""))))
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 identifier = path.split("/")[3]
                 return self.reply(200, self.server.manager.cancel(identifier))
             self.reply(404, {"error": "API를 찾을 수 없습니다."})
         except PermissionError as e:
             self.reply(403, {"error": str(e)})
-        except KeyError:
-            self.reply(404, {"error": "점검 작업을 찾을 수 없습니다."})
+        except KeyError as e:
+            self.reply(404, {"error": e.args[0] if e.args and isinstance(e.args[0], str) and "찾을 수 없습니다" in e.args[0]
+                             else "점검 작업을 찾을 수 없습니다."})
         except (ValueError, OSError) as e:
             self.reply(400, {"error": str(e)[:500]})
         except Exception:
