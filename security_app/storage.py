@@ -104,8 +104,8 @@ def upload_folder(files):
                 raw = base64.b64decode(encoded, validate=True)
             except (ValueError, TypeError) as e:
                 raise ValueError("올바르지 않은 파일 데이터입니다.") from e
-            if len(raw) > 5 * 1024 * 1024:
-                raise ValueError("폴더 업로드의 개별 파일은 최대 5 MB입니다.")
+            if len(raw) > 20 * 1024 * 1024:
+                raise ValueError("폴더 업로드의 개별 파일은 최대 20 MB입니다.")
             total += len(raw)
             if total > 25 * 1024 * 1024:
                 raise ValueError("폴더 업로드 전체 크기는 최대 25 MB입니다.")

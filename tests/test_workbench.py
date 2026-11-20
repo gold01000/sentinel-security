@@ -149,8 +149,8 @@ class WorkbenchTests(unittest.TestCase):
             time.sleep(0.03)
         self.fail("Job did not finish")
 
-    def test_nineteen_playbooks_vendored(self):
-        self.assertEqual(len(CATALOG), 19)
+    def test_playbooks_vendored(self):
+        self.assertEqual(len(CATALOG), 20)
         from security_app.storage import ROOT
         self.assertTrue(all((ROOT / "playbooks" / s["id"] / "SKILL.md").is_file() for s in CATALOG))
 

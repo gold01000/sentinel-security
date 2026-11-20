@@ -28,7 +28,7 @@ def main():
             page.on("console", lambda m: violations.append(m.text) if m.type == "error" and "Content Security Policy" in m.text else None)
             page.goto(f"http://127.0.0.1:{app.server_port}")
             page.wait_for_selector(".skill-option")
-            assert page.locator(".skill-option").count() == 6
+            assert page.locator(".skill-option").count() == 7
             page.screenshot(path=str(output / "source-desktop.png"), full_page=True)
             assert page.locator("#folder-upload").count() == 1
             assert page.locator("#browse-source").count() == 0

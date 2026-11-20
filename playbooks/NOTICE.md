@@ -11,3 +11,9 @@
 별도의 제한된 스캐너 어댑터와 GET 기반 API 검사기를 구현했습니다.
 LLM에는 선택한 스킬의 역할과 원본 절차 제목, 마스킹한 검사 결과를 제공합니다.
 원본의 전체 공격 절차·검증 기능을 자동화했다는 의미는 아닙니다.
+
+## Sentinel 자체 플레이북
+
+`auditing-single-file-web-tools/SKILL.md`는 위 저장소의 원문이 아니라 Sentinel이 직접 작성한 문서입니다.
+라이브러리 취약점 시그니처는 retire.js DB(Apache-2.0)를 사용하며 출처·커밋·해시는
+`rules/retire/SOURCE.md`에 기록했습니다.

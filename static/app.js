@@ -92,6 +92,7 @@ const checkCoverage = {
   'testing-api-security-with-owasp-top-10': ['지정 API 익명·인증 GET 비교', 'rate limit 응답 헤더', '1 MB 이상 대용량 응답', '서버 오류 응답', '변경 요청·부하 테스트 제외'],
   'auditing-mcp-servers-for-tool-poisoning': ['MCP 설정 JSON', '도구 설명 내 은폐 지시문', '원격 평문 연결', '고정 인증정보 후보', '패키지 버전 고정'],
   'securing-agentic-ai-tool-invocation': ['도구 허용 목록', '인자 스키마 검증', '고위험 호출 사용자 승인', '도구 호출 감사 로그'],
+  'auditing-single-file-web-tools': ['HTML·JS 파일의 내장 라이브러리 버전(retire.js 시그니처)', '알려진 CVE와 수정 버전·임시 완화 설정', 'base64·gzip으로 숨겨진 내장 코드 해제', '외부 서버 통신·외부 리소스 로드', 'eval·HTML 삽입·sandbox 없는 iframe', '클라이언트 측 잠금·브라우저 저장소·암호화 구현'],
   'performing-web-application-vulnerability-triage': ['동일 스킬·규칙·위치의 중복 발견 제거', '심각도 기준 결과 정렬', '검사 실패·건너뛰기·부분 완료 상태 보존', '발견 항목을 검토 후보로 구분']
 };
 const statusLabels = {queued:'대기 중', running:'점검 중', analyzing:'LLM 분석 중', completed:'범위 내 완료', partial:'일부 미검사', failed:'실행 실패', skipped:'미검사', cancelled:'중지됨', interrupted:'서버 재시작으로 중단'};
@@ -248,8 +249,8 @@ async function uploadFolder(fileList) {
   if (!files.length) return;
   if (files.length > 5000) return toast('폴더는 최대 5,000개 파일까지 업로드할 수 있습니다.', true);
   const total = files.reduce((sum,file) => sum + file.size, 0);
-  if (total > 25*1024*1024 || files.some((file) => file.size > 5*1024*1024))
-    return toast('폴더는 전체 25 MB, 개별 파일 5 MB 이하여야 합니다.', true);
+  if (total > 25*1024*1024 || files.some((file) => file.size > 20*1024*1024))
+    return toast('폴더는 전체 25 MB, 개별 파일 20 MB 이하여야 합니다.', true);
   state.uploading = true; updateStartButton();
   const rootName = (files[0].webkitRelativePath || files[0].name).split('/')[0];
   $('upload-status').textContent = rootName + ' · ' + files.length + '개 파일을 읽는 중…';

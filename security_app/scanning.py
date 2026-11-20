@@ -19,7 +19,8 @@ import time
 import urllib.parse
 
 from .catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
-                      DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, BY_ENGINE, BY_ID)
+                      DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, CLIENT_BUNDLE, BY_ENGINE, BY_ID)
+from . import client_bundle as bundle_audit
 from .network import fetch, scoped_url, origin, AuthenticatedSession
 from .storage import DATA, ROOT, resolve_source
 
@@ -1035,6 +1036,51 @@ class Scan:
         return f"텍스트 소스 {files}개 중 도구 호출 후보 {len(tool_files)}개 파일 검사. 프레임워크별 런타임 정책 우회는 미검사."
 
 
+    def bundle_files(self, limits):
+        source = resolve_source(self.options["source_path"])
+        count, total = 0, 0
+        for parent, dirs, files in os.walk(source, followlinks=False):
+            self.checkpoint()
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and not (pathlib.Path(parent) / d).is_symlink()
+                             and (pathlib.Path(parent) / d).resolve() != DATA)
+            for name in sorted(files):
+                path = pathlib.Path(parent) / name
+                if path.suffix.lower() not in bundle_audit.EXTENSIONS or path.is_symlink() or not path.is_file():
+                    continue
+                location = str(path.relative_to(source))
+                size = path.stat().st_size
+                if size > bundle_audit.MAX_FILE_BYTES:
+                    limits.append(f"{location}: {bundle_audit.MAX_FILE_BYTES // 1024 // 1024} MB 초과로 제외")
+                    continue
+                if count >= MAX_FILES or total + size > bundle_audit.MAX_TOTAL_BYTES:
+                    limits.append("파일 수·총 용량 제한에 도달해 나머지 HTML·JS 파일을 제외했습니다.")
+                    return
+                try:
+                    text = path.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    limits.append(f"{location}: UTF-8로 읽을 수 없어 제외")
+                    continue
+                count += 1
+                total += size
+                self.stats["files_scanned"] = self.stats.get("files_scanned", 0) + 1
+                self.stats["bytes_scanned"] = self.stats.get("bytes_scanned", 0) + size
+                yield location, text
+
+    def client_bundle(self):
+        limits = []
+        emit = lambda **f: self.finding(CLIENT_BUNDLE, f["title"], f["severity"], f["location"], f["evidence"],
+                                        f["recommendation"], f["rule"], f["line"])
+        stats = bundle_audit.audit(self.bundle_files(limits), emit, self.checkpoint)
+        if not stats["files"] and not limits:
+            raise Skip("HTML·JavaScript 파일(.html·.htm·.js·.mjs)을 찾지 못했습니다.")
+        note = (f"HTML·JS {stats['files']}개 · 내장 코드 {stats['decoded']}개 해제 · 라이브러리 {stats['libraries']}개 식별 "
+                f"(retire.js 시그니처, Python 비호환 규칙 {stats['skipped_patterns']}개 제외). "
+                "버전 문자열이 없는 라이브러리·난독화 코드는 식별하지 못할 수 있으며, 브라우저 실행·실제 네트워크 요청은 미검사.")
+        problems = limits + stats["limits"]
+        if problems:
+            raise Partial(note + " / " + " / ".join(problems[:10]))
+        return note
+
     def triage(self):
         unique = {}
         for f in self.findings:
@@ -1051,7 +1097,7 @@ class Scan:
             for engine, func in [("semgrep", self.semgrep), ("gitleaks", self.gitleaks), ("trivy", self.trivy)]:
                 self.stage(BY_ENGINE[engine], func)
             for skill, func in [(DEPENDENCY_CONFUSION, self.dependency_confusion), (TYPOSQUAT, self.typosquatting),
-                                (MALICIOUS_NPM, self.malicious_npm)]:
+                                (MALICIOUS_NPM, self.malicious_npm), (CLIENT_BUNDLE, self.client_bundle)]:
                 self.stage(skill, func)
         elif kind == "web":
             for skill, func in [(BY_ENGINE["zap"], self.zap), (AUTH, self.auth), (BOLA, self.bola), (BOPLA, self.bopla),

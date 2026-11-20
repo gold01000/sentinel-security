@@ -21,9 +21,14 @@ SPECS = [
     ("auditing-mcp-servers-for-tool-poisoning", "MCP 서버·도구 오염", "ai", "builtin", "MCP 설정·도구 설명·명령 고정·비밀정보 전달 검사"),
     ("securing-agentic-ai-tool-invocation", "에이전트 도구 호출 통제", "ai", "builtin", "도구 허용 목록·인자 검증·승인·감사 로그 검사"),
     ("performing-web-application-vulnerability-triage", "결과 검토·우선순위", "shared", "builtin", "중복 제거·우선순위 정리·LLM 검토"),
+    ("auditing-single-file-web-tools", "단일 HTML·JS 도구 점검", "source", "builtin",
+     "내장 라이브러리 취약 버전·숨겨진 코드·외부 통신·클라이언트 잠금·암호화 구현 검사",
+     "https://github.com/RetireJS/retire.js"),
 ]
+# Specs with a sixth element are Sentinel-authored; the URL points at their signature data source.
 CATALOG = [{"id": s[0], "name": s[1], "category": s[2], "engine": s[3], "description": s[4],
-            "url": f"https://github.com/mukul975/Anthropic-Cybersecurity-Skills/tree/{UPSTREAM_COMMIT}/skills/{s[0]}"} for s in SPECS]
+            "url": s[5] if len(s) > 5 else
+            f"https://github.com/mukul975/Anthropic-Cybersecurity-Skills/tree/{UPSTREAM_COMMIT}/skills/{s[0]}"} for s in SPECS]
 BY_ID = {s["id"]: s for s in CATALOG}
 BY_ENGINE = {s["engine"]: s["id"] for s in CATALOG if s["engine"] != "builtin"}
 DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM = [s["id"] for s in CATALOG[3:6]]
@@ -32,3 +37,4 @@ PENTEST, API_TOP10 = [s["id"] for s in CATALOG[13:15]]
 PRIVACY = CATALOG[15]["id"]
 MCP_AUDIT, AGENT_TOOLS = [s["id"] for s in CATALOG[16:18]]
 TRIAGE = CATALOG[18]["id"]
+CLIENT_BUNDLE = CATALOG[19]["id"]

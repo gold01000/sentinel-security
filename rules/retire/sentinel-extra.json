@@ -1,0 +1,38 @@
+{
+  "sheetjs": {
+    "npmname": "xlsx",
+    "licenses": ["Apache-2.0"],
+    "vulnerabilities": [
+      {
+        "below": "0.19.3",
+        "severity": "high",
+        "cwe": ["CWE-1321"],
+        "identifiers": {
+          "summary": "SheetJS prototype pollution when reading specially crafted files",
+          "CVE": ["CVE-2023-30533"],
+          "githubID": "GHSA-4r6h-8v6p-xvw6"
+        },
+        "info": ["https://github.com/advisories/GHSA-4r6h-8v6p-xvw6", "https://cdn.sheetjs.com/advisories/CVE-2023-30533"]
+      },
+      {
+        "below": "0.20.2",
+        "severity": "high",
+        "cwe": ["CWE-1333"],
+        "identifiers": {
+          "summary": "SheetJS regular expression denial of service (ReDoS)",
+          "CVE": ["CVE-2024-22363"],
+          "githubID": "GHSA-5pgg-2g8v-p4x9"
+        },
+        "info": ["https://github.com/advisories/GHSA-5pgg-2g8v-p4x9", "https://cdn.sheetjs.com/advisories/CVE-2024-22363"]
+      }
+    ],
+    "extractors": {
+      "filename": ["xlsx(?:\\.full|\\.core|\\.mini)?(?:\\.min)?-(§§version§§)\\.js"],
+      "uri": ["/xlsx[@-](§§version§§)/", "/xlsx/(§§version§§)/"],
+      "filecontent": [
+        "function make_xlsx_lib\\(\\w+\\)\\{\\w+\\.version=['\"](§§version§§)['\"]",
+        "XLSX\\.version\\s*=\\s*['\"](§§version§§)['\"]"
+      ]
+    }
+  }
+}
