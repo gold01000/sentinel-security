@@ -9,7 +9,8 @@ license: Apache-2.0
 # 단일 HTML·JS 도구 점검
 
 이 플레이북은 외부 공개 스킬 저장소에서 가져온 것이 아니라 Sentinel이 직접 작성했습니다.
-라이브러리 취약점 시그니처는 retire.js DB(`rules/retire/`)를 사용합니다.
+라이브러리 취약점 시그니처는 retire.js DB(`rules/retire/`)를 사용하고,
+설치된 경우 OSV.dev npm 오프라인 색인(`.security-data/rules/osv/`)을 함께 대조합니다.
 
 ## 대상
 
@@ -27,7 +28,9 @@ license: Apache-2.0
 ### 2. 내장 라이브러리 식별
 - retire.js `filecontent`·`filecontentreplace`·`filename`·`uri`·`hashes` 시그니처 적용
 - 시간 제한이 있는 별도 프로세스에서 매칭(조작된 입력의 정규식 지연 대비)
-- 알려진 취약 버전 범위와 비교해 CVE, 수정 버전, 임시 완화 방법 제시
+- 라이선스 배너 주석(`/*! name v1.2.3`, `@license name 1.2.3`)으로 추가 식별(OSV에 등록된 npm 이름만)
+- retire.js 범위와 OSV 범위를 함께 비교해 CVE, 수정 버전, 임시 완화 방법 제시
+  (retire.js가 아는 CVE는 retire.js 범위 우선, OSV 수정 버전 미지정 항목은 별도 표시)
 - PDF.js CVE-2024-4367은 `isEvalSupported:false` 설정 여부로 완화 상태 판정
 
 ### 3. 외부 통신

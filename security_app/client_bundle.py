@@ -7,6 +7,7 @@ risky client-side patterns are reported as review candidates.
 """
 import base64
 import binascii
+import functools
 import json
 import os
 import pathlib
@@ -15,9 +16,18 @@ import subprocess
 import sys
 import zlib
 
-from .storage import ROOT
+from .storage import DATA, ROOT
 
 RETIRE_DIR = ROOT / "rules" / "retire"
+OSV_INDEX = DATA / "rules" / "osv" / "npm-index.json"
+# retire.js library name -> npm package name when the repository has no ``npmname``.
+NPM_ALIASES = {"sheetjs": "xlsx", "ember": "ember-source", "prototypejs": "prototype", "jquery.prettyphoto": "",
+               "extjs": "", "pendo": "", "sessvars": "", "flowplayer": "", "dont check": "", "dwr": "", "yui": "yui"}
+BANNER_START_RE = re.compile(r"/\*[!*]|@license\b|@preserve\b")
+BANNER_RE = re.compile(r"^((?:@[\w.-]+/)?[A-Za-z][\w.-]*(?:\s[A-Z][\w.-]*)?)\s+(?:-\s+)?v?(\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?)\b")
+BANNER_STOP = {"version", "v", "copyright", "license", "build", "built", "released", "release", "updated", "rev",
+               "revision", "es", "ecmascript", "unicode", "node", "http", "https", "html", "css", "the", "and", "for"}
+MAX_BANNERS = 2000
 REPOS = [RETIRE_DIR / "jsrepository-v4.json", RETIRE_DIR / "sentinel-extra.json"]
 WORKER = pathlib.Path(__file__).with_name("retire_match.py")
 EXTENSIONS = {".html", ".htm", ".xhtml", ".js", ".mjs", ".cjs"}
@@ -231,11 +241,92 @@ def vulnerable(entry_vulns, version):
 
 
 def load_repos():
-    merged = {}
+    """Return ({library: [vulnerabilities]}, {library: npm package name})."""
+    merged, npm = {}, {}
     for path in REPOS:
         for name, entry in json.loads(path.read_text(encoding="utf-8")).items():
             merged.setdefault(name, []).extend(entry.get("vulnerabilities") or [])
-    return merged
+            alias = NPM_ALIASES.get(name.lower(), entry.get("npmname") or name.lower())
+            if alias:
+                npm.setdefault(name, alias.lower())
+    return merged, npm
+
+
+def load_osv():
+    """Load the offline OSV npm index installed by scripts/install_rules.py, or None."""
+    try:
+        data = json.loads(OSV_INDEX.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data.get("packages"), dict) and isinstance(data.get("vulns"), dict) else None
+
+
+def _cmp(a, b):
+    return -1 if version_lt(a, b) else 1 if version_lt(b, a) else 0
+
+
+def in_range(events, version):
+    """Evaluate an OSV SEMVER/ECOSYSTEM event list for ``version``."""
+    def key(event):
+        return "0" if event[1] == "0" else event[1]
+    affected = False
+    for kind, value in sorted(events, key=functools.cmp_to_key(lambda x, y: _cmp(key(x), key(y)))):
+        if kind == "introduced" and (value == "0" or not version_lt(version, value)):
+            affected = True
+        elif kind == "fixed" and not version_lt(version, value):
+            affected = False
+        elif kind == "last_affected" and version_lt(value, version):
+            affected = False
+    return affected
+
+
+def osv_matches(osv, package, version):
+    """Return [{id, aliases, summary, severity, fixed}] OSV advisories affecting ``package@version``."""
+    if not osv or not package or not re.match(r"\d", version or ""):
+        return []
+    hits = {}
+    for entry in osv["packages"].get(package.lower(), []):
+        ranges = [r for r in entry.get("ranges", []) if in_range(r, version)]
+        if version in entry.get("versions", []) or ranges:
+            fixes = [v for r in entry.get("ranges", []) for k, v in r if k == "fixed" and version_lt(version, v)]
+            fixed = functools.reduce(lambda a, b: a if version_lt(a, b) else b, fixes) if fixes else ""
+            info = osv["vulns"].get(entry["id"], {})
+            hit = hits.setdefault(entry["id"], {"id": entry["id"], "aliases": info.get("aliases", []),
+                                                "summary": info.get("summary", ""),
+                                                "severity": info.get("severity", "medium"), "fixed": fixed,
+                                                "open_ended": bool(ranges) and all(
+                                                    all(k == "introduced" for k, _ in r) for r in ranges)})
+            if fixed and (not hit["fixed"] or version_lt(fixed, hit["fixed"])):
+                hit["fixed"] = fixed
+    return list(hits.values())
+
+
+def banner_candidates(name):
+    base = name.lower().replace(" ", "-")
+    out = [base]
+    if base.endswith(".js"):
+        out.append(base[:-3])
+    elif base.endswith("js") and len(base) > 4:
+        out.append(base[:-2].rstrip(".-"))
+    out.append(base + ".js")
+    return out
+
+
+def banners(text, known):
+    """Find ``/*! name v1.2.3`` style license banners whose name is a known npm package."""
+    found = {}
+    for n, m in enumerate(BANNER_START_RE.finditer(text)):
+        if n >= MAX_BANNERS:
+            break
+        head = text[m.end():m.end() + 200]
+        head = re.sub(r"^(?:[\s*!]|@license\b|@preserve\b)+", "", head)
+        b = BANNER_RE.match(head)
+        if not b or b.group(1).lower() in BANNER_STOP:
+            continue
+        package = next((c for c in banner_candidates(b.group(1)) if c in known), None)
+        if package:
+            found.setdefault(package, b.group(2))
+    return found
 
 
 def fingerprint(units, cancel_check=None):
@@ -270,10 +361,76 @@ def fixed_version(vulns):
     return best
 
 
+def vuln_ids(vulns):
+    return {c for v in vulns for c in ((v.get("identifiers", {}).get("CVE") or [])
+                                       + [v.get("identifiers", {}).get("githubID", "")]) if c}
+
+
+def report_library(unit, emit, library, version, via, retire_vulns, osv_hits, retire_known=()):
+    """Emit one finding for an identified library, merging retire.js and OSV advisories.
+
+    OSV advisories that retire.js already tracks for this library are judged by retire.js ranges,
+    which also cover builds published outside npm (e.g. SheetJS CDN releases).
+    """
+    known_ids = vuln_ids(retire_known) | vuln_ids(retire_vulns)
+    extras = [h for h in osv_hits or [] if not ({h["id"], *h["aliases"]} & known_ids)]
+    if not retire_vulns and not extras:
+        checked = "retire.js" + (" · OSV" if osv_hits is not None else "")
+        emit(title=f"내장 라이브러리 {library} {version}", severity="info", location=unit.location, line=None,
+             rule=f"library:{library}",
+             evidence=f"식별 방식: {via} · {checked} 기준 알려진 취약 버전 범위에 해당하지 않음",
+             recommendation="최신 보안 공지를 주기적으로 확인하고, 라이브러리 출처와 버전을 기록해 두세요.")
+        return 0
+    ids = sorted({c for v in retire_vulns for c in (v.get("identifiers", {}).get("CVE") or
+                                                    [v.get("identifiers", {}).get("githubID", "")]) if c})
+    ids += sorted({next((a for a in h["aliases"] if a.startswith("CVE-")), h["id"]) for h in extras} - set(ids))
+    summaries = list(dict.fromkeys([v.get("identifiers", {}).get("summary", "") for v in retire_vulns]
+                                   + [h["summary"] for h in extras]))
+    summaries = [x for x in summaries if x]
+    summary_text = "; ".join(summaries[:6]) + (f" 외 {len(summaries) - 6}건" if len(summaries) > 6 else "")
+    links = " ".join(dict.fromkeys(i for v in retire_vulns for i in (v.get("info") or [])[:1]))
+    if not links and extras:
+        links = " ".join(f"https://osv.dev/vulnerability/{h['id']}" for h in extras[:3])
+    fixes = [f for f in [fixed_version(retire_vulns)] + [h["fixed"] for h in extras] if f]
+    fix = functools.reduce(lambda x, y: y if version_lt(x, y) else x, fixes) if fixes else ""
+    sev = severity_of(list(retire_vulns) + [{"severity": h["severity"]} for h in extras])
+    sources = ([f"retire.js {len(retire_vulns)}건"] if retire_vulns else []) + ([f"OSV 추가 {len(extras)}건"] if extras else [])
+    open_ended = [h["id"] for h in extras if h.get("open_ended")]
+    if open_ended:
+        sources.append(f"이 중 {len(open_ended)}건은 OSV에 수정 버전이 없어 모든 버전으로 표기됨 — 배포처 공지로 수정 여부 확인")
+    title = f"취약한 내장 라이브러리 {library} {version}"
+    rec = (f"{library}을(를) {fix} 이상으로 교체하세요. " if fix else f"{library}의 수정 버전으로 교체하세요. ")
+    mitigation = ""
+    if library == "pdf.js" and "CVE-2024-4367" in ids:
+        calls, offs = len(GETDOC_RE.findall(unit.text)), len(EVAL_OFF_RE.findall(unit.text))
+        if calls and offs >= calls:
+            sev, title = "low", title + " (완화 설정 확인됨)"
+            mitigation = f" · getDocument 호출 {calls}곳 모두 isEvalSupported:false 확인"
+        elif offs:
+            mitigation = f" · getDocument 호출 {calls}곳 중 isEvalSupported:false {offs}곳만 확인"
+        rec += ("교체 전 임시 완화: 모든 pdfjsLib.getDocument({...}) 호출에 isEvalSupported: false를 지정하세요. "
+                "그 전까지 출처를 모르는 PDF를 열지 마세요.")
+    else:
+        rec += "교체 전까지 출처를 모르는 파일·데이터를 이 도구로 처리하지 마세요."
+    rule = f"retire:{library}" if retire_vulns else f"osv:{library}"
+    emit(title=title, severity=sev, location=unit.location, line=None, rule=rule,
+         evidence=f"{', '.join(ids[:20])}{f' 외 {len(ids) - 20}건' if len(ids) > 20 else ''} · {summary_text} · "
+                  f"근거: {' + '.join(sources)} · 식별: {via}{mitigation}" + (f" · 참고: {links}" if links else ""),
+         recommendation=rec + " 교체 후 주요 기능을 다시 시험하세요.")
+    return len(extras)
+
+
 def audit(files, emit, checkpoint=lambda: None):
     """Audit ``files`` [(label, text)] and call ``emit(**finding)`` per candidate. Returns stats."""
-    stats = {"files": 0, "units": 0, "decoded": 0, "libraries": 0, "skipped_patterns": 0, "limits": []}
-    repo = load_repos()
+    stats = {"files": 0, "units": 0, "decoded": 0, "libraries": 0, "banners": 0, "osv_extra": 0,
+             "skipped_patterns": 0, "limits": [], "osv": None}
+    repo, npm_names = load_repos()
+    osv = load_osv()
+    if osv:
+        stats["osv"] = osv.get("source", {}).get("built_at", "")[:10] or "?"
+    known = set(osv["packages"]) if osv else set()
+    known |= set(npm_names.values())
+    npm_to_library = {v: k for k, v in npm_names.items()}
     for label, text in files:
         checkpoint()
         stats["files"] += 1
@@ -302,39 +459,29 @@ def audit(files, emit, checkpoint=lambda: None):
         for m in matches:
             by_unit.setdefault(m["unit"], []).append(m)
         for unit in units:
+            checkpoint()
+            seen = set()
             for m in by_unit.get(unit.id, []):
                 stats["libraries"] += 1
-                vulns = vulnerable(repo.get(m["library"], []), m["version"])
-                if not vulns:
-                    emit(title=f"내장 라이브러리 {m['library']} {m['version']}", severity="info", location=unit.location,
-                         line=None, rule=f"library:{m['library']}",
-                         evidence=f"식별 방식: retire.js {m['via']} 시그니처 · 알려진 취약 버전 범위에 해당하지 않음",
-                         recommendation="최신 보안 공지를 주기적으로 확인하고, 라이브러리 출처와 버전을 기록해 두세요.")
+                package = npm_names.get(m["library"], "")
+                seen.add(package or m["library"].lower())
+                hits = osv_matches(osv, package, m["version"]) if osv else None
+                stats["osv_extra"] += report_library(unit, emit, m["library"], m["version"],
+                                                     f"retire.js {m['via']} 시그니처",
+                                                     vulnerable(repo.get(m["library"], []), m["version"]), hits,
+                                                     repo.get(m["library"], []))
+            for package, version in banners(unit.text, known).items():
+                if package in seen:
                     continue
-                ids = sorted({c for v in vulns for c in (v.get("identifiers", {}).get("CVE") or
-                                                          [v.get("identifiers", {}).get("githubID", "")]) if c})
-                summaries = "; ".join(dict.fromkeys(v.get("identifiers", {}).get("summary", "") for v in vulns))
-                links = " ".join(dict.fromkeys(i for v in vulns for i in (v.get("info") or [])[:1]))
-                fix = fixed_version(vulns)
-                sev = severity_of(vulns)
-                title = f"취약한 내장 라이브러리 {m['library']} {m['version']}"
-                rec = (f"{m['library']}을(를) {fix} 이상으로 교체하세요. " if fix else f"{m['library']}의 수정 버전으로 교체하세요. ")
-                mitigation = ""
-                if m["library"] == "pdf.js" and "CVE-2024-4367" in ids:
-                    calls, offs = len(GETDOC_RE.findall(unit.text)), len(EVAL_OFF_RE.findall(unit.text))
-                    if calls and offs >= calls:
-                        sev, title = "low", title + " (완화 설정 확인됨)"
-                        mitigation = f" · getDocument 호출 {calls}곳 모두 isEvalSupported:false 확인"
-                    elif offs:
-                        mitigation = f" · getDocument 호출 {calls}곳 중 isEvalSupported:false {offs}곳만 확인"
-                    rec += ("교체 전 임시 완화: 모든 pdfjsLib.getDocument({...}) 호출에 isEvalSupported: false를 지정하세요. "
-                            "그 전까지 출처를 모르는 PDF를 열지 마세요.")
-                else:
-                    rec += "교체 전까지 출처를 모르는 파일·데이터를 이 도구로 처리하지 마세요."
-                emit(title=title, severity=sev, location=unit.location, line=None, rule=f"retire:{m['library']}",
-                     evidence=f"{', '.join(ids)} · {summaries} · 식별: retire.js {m['via']} 시그니처{mitigation}"
-                              + (f" · 참고: {links}" if links else ""),
-                     recommendation=rec + " 교체 후 주요 기능을 다시 시험하세요.")
+                seen.add(package)
+                stats["libraries"] += 1
+                stats["banners"] += 1
+                library = npm_to_library.get(package)
+                retire_vulns = vulnerable(repo.get(library, []), version) if library else []
+                hits = osv_matches(osv, package, version) if osv else None
+                stats["osv_extra"] += report_library(unit, emit, package, version,
+                                                     "라이선스 배너 주석 (이름·버전 표기 기준, 신뢰도 중간)",
+                                                     retire_vulns, hits, repo.get(library, []) if library else [])
         checkpoint()
         for unit in units:
             inspect_unit(unit, emit)

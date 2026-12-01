@@ -29,6 +29,21 @@ ZAP_LOCK = threading.Lock()
 MAX_FILES = 5000
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
+SEMGREP_REGISTRY = DATA / "rules" / "semgrep" / "registry.yaml"
+SOURCE_LANGUAGES = {
+    ".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".scala": "scala",
+    ".go": "go", ".php": "php", ".cs": "csharp", ".rb": "ruby", ".rs": "rust", ".swift": "swift", ".c": "c", ".h": "c",
+    ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp", ".sh": "bash", ".cls": "apex", ".clj": "clojure", ".ex": "elixir",
+    ".exs": "elixir", ".ml": "ocaml", ".dart": "dart", ".vue": "vue", ".lua": "lua", ".pl": "perl",
+    ".r": "r", ".vb": "vb.net", ".groovy": "groovy",
+}
+LANGUAGE_LABELS = {"python": "Python", "javascript": "JavaScript", "typescript": "TypeScript", "java": "Java",
+                   "kotlin": "Kotlin", "scala": "Scala", "go": "Go", "php": "PHP", "csharp": "C#", "ruby": "Ruby",
+                   "rust": "Rust", "swift": "Swift", "c": "C", "cpp": "C++", "bash": "Shell", "apex": "Apex",
+                   "clojure": "Clojure", "elixir": "Elixir", "ocaml": "OCaml", "dart": "Dart", "objective-c": "Objective-C",
+                   "vue": "Vue", "lua": "Lua", "perl": "Perl", "r": "R", "vb.net": "VB.NET", "groovy": "Groovy",
+                   "sql": "SQL"}
 EXCLUDED_DIRS = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", ".security-data", "dist", "build"}
 SEVERITIES = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SECRET_PATTERNS = [
@@ -238,32 +253,82 @@ class Scan:
             raise Skip(f"{engine}가 설치되지 않았습니다. README 설치 안내를 참고하세요.")
         return binary
 
+    def semgrep_configs(self):
+        configs, languages = [ROOT / "rules" / "semgrep.yaml"], {"python", "javascript", "typescript"}
+        source_info = {}
+        if SEMGREP_REGISTRY.is_file():
+            configs.append(SEMGREP_REGISTRY)
+            try:
+                source_info = json.loads((SEMGREP_REGISTRY.parent / "SOURCE.json").read_text(encoding="utf-8"))
+                languages |= set(source_info.get("languages", {}))
+            except (OSError, ValueError):
+                source_info = {}
+        return configs, languages, source_info
+
+    def source_languages(self, source):
+        """Count source files per language by extension (bounded walk)."""
+        counts, seen = {}, 0
+        for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
+            for name in files:
+                lang = SOURCE_LANGUAGES.get(pathlib.Path(name).suffix.lower())
+                if lang:
+                    counts[lang] = counts.get(lang, 0) + 1
+                seen += 1
+                if seen > 200000:
+                    return counts
+        return counts
+
     def semgrep(self):
         binary = self.require("semgrep")
         source = resolve_source(self.options["source_path"])
-        local_rules = ROOT / "rules" / "semgrep.yaml"
-        cmd = [binary, "scan", "--config", str(local_rules), "--json", "--metrics=off", "--timeout", "10", "--max-target-bytes", str(MAX_FILE_BYTES)]
+        configs, supported, registry = self.semgrep_configs()
+        cmd = [binary, "scan", "--json", "--metrics=off", "--timeout", "10", "--max-target-bytes", str(MAX_FILE_BYTES)]
+        for config in configs:
+            cmd += ["--config", str(config)]
         for directory in sorted(EXCLUDED_DIRS):
             cmd += ["--exclude", directory]
         cmd.append(str(source))
-        code, text, err = self.command(cmd)
+        code, text, err = self.command(cmd, timeout=1800)
         if code not in (0, 1):
             raise ValueError(f"Semgrep 실행 실패 (종료 코드 {code}). " + redact(err, self.secrets)[:250])
         data = json.loads(text)
         for item in data.get("results", []):
             extra = item.get("extra", {})
-            self.finding(BY_ENGINE["semgrep"], extra.get("message", "코드 보안 패턴 발견"),
+            meta = extra.get("metadata", {}) or {}
+            remediation = meta.get("remediation")
+            if not remediation:
+                cwe = meta.get("cwe")
+                cwe = ", ".join(c.split(":")[0] for c in cwe) if isinstance(cwe, list) else str(cwe or "").split(":")[0]
+                refs = [r for r in (meta.get("references") or []) if isinstance(r, str)][:2]
+                remediation = "주변 코드와 실제 입력 흐름을 확인하세요." + (f" 분류: {cwe}." if cwe else "") + (
+                    " 참고: " + " ".join(refs) if refs else "")
+            self.finding(BY_ENGINE["semgrep"], extra.get("message", "코드 보안 패턴 발견").strip()[:500],
                          {"ERROR": "high", "WARNING": "medium", "INFO": "info"}.get(extra.get("severity"), "medium"),
-                         relative_location(item.get("path", ""), source), extra.get("lines", ""),
-                         extra.get("metadata", {}).get("remediation", "주변 코드와 실제 입력 흐름을 확인하세요."),
-                         item.get("check_id", ""), item.get("start", {}).get("line"))
-        count = len(data.get("paths", {}).get("scanned", []))
+                         relative_location(item.get("path", ""), source), semgrep_lines(item, source),
+                         remediation, re.sub(r"^.*?rules\.(?:semgrep\.)?", "", item.get("check_id", "")),
+                         item.get("start", {}).get("line"))
+        scanned = data.get("paths", {}).get("scanned", [])
+        count = len(scanned)
         self.stats["files_scanned"] = max(self.stats["files_scanned"], count)
+        present = self.source_languages(source)
+        checked = {lang: n for lang, n in present.items() if lang in supported}
+        missing = {lang: n for lang, n in present.items() if lang not in supported}
+        rules = "로컬 기본 규칙 8개" + (f" + semgrep-rules {registry.get('rules', '?')}개 ({str(registry.get('commit', ''))[:12]})"
+                                       if registry else " (공개 규칙 미설치: scripts/install_rules.py semgrep)")
+        langs = ", ".join(f"{LANGUAGE_LABELS.get(k, k)} {v}" for k, v in sorted(checked.items(), key=lambda x: -x[1]))
+        note = f"{rules}로 {count}개 파일 검사" + (f" · 언어별 파일: {langs}" if langs else "")
+        if missing:
+            note += " · 규칙 없는 언어(미검사): " + ", ".join(
+                f"{LANGUAGE_LABELS.get(k, k)} {v}개" for k, v in sorted(missing.items(), key=lambda x: -x[1]))
         if not count and not data.get("errors"):
-            raise Skip("선택한 폴더에 기본 규칙이 지원하는 소스 파일이 없습니다.")
+            raise Skip("선택한 폴더에 Semgrep 규칙이 지원하는 소스 파일이 없습니다." + (
+                " 규칙 없는 언어: " + ", ".join(LANGUAGE_LABELS.get(k, k) for k in missing) if missing else ""))
         if data.get("errors"):
-            raise Partial(f"{count}개 파일 검사. 파싱·시간 제한 오류 {len(data['errors'])}건으로 일부 미검사.")
-        return f"로컬 기본 규칙으로 {count}개 파일 검사. 파일 간 권한 흐름은 별도 검토가 필요합니다."
+            raise Partial(note + f". 파싱·시간 제한 오류 {len(data['errors'])}건으로 일부 미검사.")
+        if missing:
+            raise Partial(note + ".")
+        return note + ". 한 파일 안의 흐름만 추적하며 파일 간 데이터 흐름·권한 흐름은 별도 검토가 필요합니다."
 
     def gitleaks(self):
         binary = self.require("gitleaks")
@@ -1073,8 +1138,11 @@ class Scan:
         stats = bundle_audit.audit(self.bundle_files(limits), emit, self.checkpoint)
         if not stats["files"] and not limits:
             raise Skip("HTML·JavaScript 파일(.html·.htm·.js·.mjs)을 찾지 못했습니다.")
+        osv = (f"OSV 오프라인 색인({stats['osv']}) 대조 · 추가 취약점 {stats['osv_extra']}건" if stats["osv"] else
+               "OSV 색인 미설치(scripts/install_rules.py osv)")
         note = (f"HTML·JS {stats['files']}개 · 내장 코드 {stats['decoded']}개 해제 · 라이브러리 {stats['libraries']}개 식별 "
-                f"(retire.js 시그니처, Python 비호환 규칙 {stats['skipped_patterns']}개 제외). "
+                f"(retire.js 시그니처 + 배너 주석 {stats['banners']}개, Python 비호환 규칙 {stats['skipped_patterns']}개 제외) · "
+                f"{osv}. "
                 "버전 문자열이 없는 라이브러리·난독화 코드는 식별하지 못할 수 있으며, 브라우저 실행·실제 네트워크 요청은 미검사.")
         problems = limits + stats["limits"]
         if problems:
@@ -1129,6 +1197,25 @@ class Partial(Exception):
 def severity(value):
     v = str(value or "medium").lower()
     return v if v in SEVERITIES else "medium"
+
+
+def semgrep_lines(item, source):
+    """Matched source lines; Semgrep CE returns "requires login" instead of code when not logged in."""
+    lines = (item.get("extra") or {}).get("lines", "")
+    if lines and lines.strip() != "requires login":
+        return lines
+    try:
+        path = pathlib.Path(item.get("path", "")).resolve()
+        path.relative_to(pathlib.Path(source).resolve())
+        start = int(item["start"]["line"])
+        end = min(int(item.get("end", {}).get("line", start)), start + 4)
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return ""
+        with path.open(encoding="utf-8", errors="replace") as f:
+            picked = [line.rstrip("\n")[:300] for n, line in enumerate(f, 1) if start <= n <= end]
+        return "\n".join(picked)[:1000]
+    except (KeyError, TypeError, ValueError, OSError):
+        return ""
 
 
 def relative_location(value, source):

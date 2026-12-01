@@ -59,8 +59,29 @@ python3 run.py
 전역 설치·sudo·원격 셸 스크립트 실행은 하지 않습니다.
 앱은 `.security-data/bin`, `.venv/bin`, 시스템 PATH 순서로 도구를 찾습니다.
 
-Semgrep은 `rules/semgrep.yaml`의 로컬 기본 규칙 8개를 사용합니다.
-Python과 JavaScript/TypeScript의 대표 패턴을 검사하며 모든 언어·프레임워크의 취약점을 포괄하지 않습니다.
+Semgrep은 `rules/semgrep.yaml`의 로컬 기본 규칙 8개(Python·JavaScript/TypeScript)에 더해,
+설치된 경우 공개 규칙 [semgrep-rules](https://github.com/semgrep/semgrep-rules)의 보안 규칙을 함께 사용합니다.
+점검 결과에는 언어별 검사 파일 수와 **규칙 없는 언어(미검사)**가 표시되며, 미검사 언어가 있으면 "일부 완료"로 기록합니다.
+오픈소스 Semgrep은 한 파일 안의 데이터 흐름만 추적합니다.
+
+### 규칙 데이터 설치 (Semgrep 공개 규칙 · OSV 색인)
+
+```bash
+.venv/bin/python scripts/install_rules.py          # 둘 다
+.venv/bin/python scripts/install_rules.py osv      # OSV만 갱신 (주기적 실행 권장)
+```
+
+- **Semgrep 공개 규칙**: 고정 커밋에서 내려받아 보안 범주·신뢰도 HIGH/MEDIUM 규칙만 골라
+  `.security-data/rules/semgrep/`에 설치합니다(현재 약 500개: Python, JS/TS, Java, Go, Ruby, C#, PHP, Scala, Kotlin, Rust 등).
+  Semgrep Rules License v1.0은 **내부 업무 목적 사용만 허용하고 재배포를 금지**하므로 Git 저장소에 넣지 않습니다.
+  설정 파일(Terraform·YAML·Dockerfile)은 Trivy가, 비밀정보는 Gitleaks가 담당하므로 제외합니다.
+  Semgrep Pro 전용 언어(Apex)와 AI API 사용 권장사항(`ai-best-practices`)도 제외합니다.
+  `--include-low`를 주면 LOW 신뢰도 규칙도 넣습니다(오탐 증가).
+- **OSV 색인**: OSV.dev npm 취약점 데이터(약 200 MB)를 내려받아 악성 패키지(MAL-)·철회 항목을 뺀
+  압축 색인(약 2 MB)을 `.security-data/rules/osv/npm-index.json`에 만듭니다. 점검 중에는 외부 통신을 하지 않습니다.
+  폐쇄망은 외부에서 받은 `all.zip`을 반입해 `--osv-zip 경로`로 색인을 만드세요.
+  매일 갱신 예시(crontab, 실패 시 기존 색인 유지):
+  `30 4 * * * cd /path/to/security && flock -n .security-data/logs/osv.lock .venv/bin/python scripts/install_rules.py osv > .security-data/logs/osv-update.log 2>&1`
 Gitleaks 기본 규칙은 `rules/gitleaks.toml`에서 확장합니다. Trivy는 취약점·설정·비밀정보 검사를 모두 실행합니다.
 Trivy의 첫 실행은 취약점 DB와 정책 번들을 내려받을 수 있습니다. 폐쇄망에서는 공식 절차에 따라 캐시를 준비하세요.
 
@@ -177,7 +198,7 @@ KISA·NCSC 등에서 받은 보안권고문을 등록하면 영향 제품·버�
 | 검사 | 내용 |
 |---|---|
 | 숨겨진 코드 해제 | `<script type="text/plain">`·data URI·긴 base64 문자열의 base64·gzip·zlib 데이터를 풀어 함께 검사 (깊이 3, 개당 40 MB, 파일당 합계 200 MB) |
-| 내장 라이브러리 취약 버전 | retire.js 시그니처로 버전을 식별하고 CVE·수정 버전·임시 완화 방법 제시. PDF.js CVE-2024-4367은 `isEvalSupported:false` 설정 시 완화로 판정 |
+| 내장 라이브러리 취약 버전 | retire.js 시그니처와 라이선스 배너 주석(`/*! name v1.2.3`)으로 라이브러리·버전을 식별하고, retire.js DB와 OSV 오프라인 색인을 함께 대조해 CVE·수정 버전·임시 완화 방법 제시. PDF.js CVE-2024-4367은 `isEvalSupported:false` 설정 시 완화로 판정 |
 | 외부 통신 | 외부 스크립트·스타일 로드와 SRI 누락, 외부 URL을 직접 넣은 fetch·XHR·WebSocket·sendBeacon 호출, 앱 코드의 외부 주소 |
 | 위험 코드 | eval·new Function, 이스케이프 없는 innerHTML 템플릿, document.write, sandbox 없는 iframe |
 | 업무 도구 특화 | 코드에 고정된 비밀번호 잠금 화면, localStorage의 서명·토큰 저장, PBKDF2 반복 횟수, 고정 IV, 보안 용도 Math.random, SHA-1·MD5 |
@@ -186,6 +207,8 @@ KISA·NCSC 등에서 받은 보안권고문을 등록하면 영향 제품·버�
 - 시그니처 매칭은 시간 제한(180초)이 있는 별도 Python 프로세스에서 실행합니다.
 - 앱 코드 패턴 검사는 3,000자를 넘는 minified 줄을 라이브러리로 보고 제외합니다.
   minified 코드에서는 외부 URL을 직접 넣은 통신 호출만 찾습니다.
+- 배너 주석 식별은 OSV에 등록된 npm 패키지 이름과 일치할 때만 사용하며, 이름만 같은 다른 라이브러리일 수 있어 신뢰도 중간으로 표시합니다.
+- retire.js가 같은 CVE의 버전 범위를 알고 있으면 retire.js 판정을 우선합니다. OSV에 수정 버전이 없는 항목(npm 밖에서 수정본을 배포한 경우 등)은 결과에 따로 표시합니다.
 - 버전 문자열을 지운 라이브러리, 직접 수정한 포크, 난독화 코드는 식별하지 못할 수 있습니다.
 - 브라우저 실행과 실제 네트워크 요청 확인은 하지 않습니다. 결과는 모두 검토 후보입니다.
 
