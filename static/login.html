@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Sentinel · 로그인</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/login.js"></script>
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <div class="login-brand"><img class="ministry-logo" src="/ministry-logo.jpg" alt="성평등가족부"><span>Sentinel · 앱 보안 점검</span></div>
+    <section class="card login-card" id="login-panel">
+      <h1>로그인</h1>
+      <p class="login-sub">발급받은 계정으로 로그인하세요.</p>
+      <form id="login-form" autocomplete="on">
+        <label for="login-username">아이디</label>
+        <input id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="32">
+        <label for="login-password">비밀번호</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+        <p id="login-error" class="login-error" role="alert"></p>
+        <button class="button primary login-button" type="submit" id="login-submit">로그인</button>
+      </form>
+      <p id="login-setup" class="login-note hidden">아직 사용자 계정이 없습니다. 서버에서 다음 명령으로 첫 관리자를 만드세요.<br><code>python3 scripts/manage_users.py create-admin 아이디</code></p>
+    </section>
+    <section class="card login-card hidden" id="change-panel">
+      <h1>비밀번호 변경</h1>
+      <p class="login-sub">임시 비밀번호로 로그인했습니다. 계속하려면 새 비밀번호를 정하세요.</p>
+      <form id="change-form">
+        <input type="text" id="change-username" autocomplete="username" hidden>
+        <label for="change-current">현재(임시) 비밀번호</label>
+        <input id="change-current" type="password" autocomplete="current-password" required maxlength="256">
+        <label for="change-new">새 비밀번호 <small id="password-rule"></small></label>
+        <input id="change-new" type="password" autocomplete="new-password" required maxlength="256">
+        <label for="change-confirm">새 비밀번호 확인</label>
+        <input id="change-confirm" type="password" autocomplete="new-password" required maxlength="256">
+        <p id="change-error" class="login-error" role="alert"></p>
+        <button class="button primary login-button" type="submit">변경하고 계속</button>
+      </form>
+    </section>
+    <p class="login-foot">세션은 60분 동안 사용하지 않거나 12시간이 지나면 끝납니다. 모든 로그인과 변경 작업은 감사 기록에 남습니다.</p>
+  </main>
+</body>
+</html>

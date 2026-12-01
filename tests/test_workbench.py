@@ -23,12 +23,26 @@ os.environ["SECURITY_SOURCE_ROOTS"] = TEST_ROOT.name
 
 from security_app.catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
                                   DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, BY_ENGINE, CATALOG)
-from security_app import llm
+from security_app import auth, llm
 from security_app.guide_prompts import profile
 from security_app.network import scoped_url, fetch
 from security_app.scanning import redact, Scan, Cancelled
 from security_app.storage import prepare, upload_zip, upload_folder, resolve_source, DEFAULT_SETTINGS, DATA
 from security_app.server import Server, merge_settings
+
+
+def login(port, username, password):
+    """Log in over HTTP and return (session_cookie_value, csrf)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("POST", "/api/login", json.dumps({"username": username, "password": password}).encode(),
+                 {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+    response = conn.getresponse()
+    data = json.loads(response.read())
+    cookie = response.getheader("Set-Cookie", "")
+    conn.close()
+    if response.status != 200:
+        raise AssertionError(f"login failed: {response.status} {data}")
+    return cookie.split(";", 1)[0].split("=", 1)[1], data["csrf"]
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -107,6 +121,10 @@ class WorkbenchTests(unittest.TestCase):
         cls.app = Server(0)
         cls.app_thread = threading.Thread(target=cls.app.serve_forever, daemon=True)
         cls.app_thread.start()
+        cls.admin_password = "workbench-admin-pass-1"
+        if not auth.find(auth.load_users(), username="wbadmin"):
+            auth.create_user("wbadmin", "admin", "테스트 관리자", cls.admin_password, must_change=False)
+        cls.cookie, cls.csrf = login(cls.app.server_port, "wbadmin", cls.admin_password)
         cls.source = pathlib.Path(TEST_ROOT.name) / "project"
         cls.source.mkdir()
         (cls.source / "sample.txt").write_text("연락처 synthetic@example.test\n010-1234-5678\n900101-1234567\n")
@@ -123,9 +141,9 @@ class WorkbenchTests(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.app.server_port, timeout=10)
         headers = {"Host": host or f"127.0.0.1:{self.app.server_port}"}
         if session:
-            headers["Cookie"] = "security_session=" + self.app.session
+            headers["Cookie"] = "sentinel_session=" + self.cookie
         if csrf:
-            headers["X-CSRF-Token"] = self.app.csrf
+            headers["X-CSRF-Token"] = self.csrf
         if origin:
             headers["Origin"] = f"http://127.0.0.1:{self.app.server_port}"
         raw = None
@@ -138,7 +156,7 @@ class WorkbenchTests(unittest.TestCase):
         content_type = response.getheader("Content-Type")
         status = response.status
         conn.close()
-        return status, json.loads(data) if content_type.startswith("application/json") else data.decode()
+        return status, json.loads(data) if (content_type or "").startswith("application/json") else data.decode()
 
     def wait_job(self, identifier):
         for _ in range(100):
@@ -155,24 +173,28 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(all((ROOT / "playbooks" / s["id"] / "SKILL.md").is_file() for s in CATALOG))
 
     def test_static_page_and_session(self):
-        status, text = self.request("GET", "/", session=False)
+        self.assertEqual(self.request("GET", "/", session=False)[0], 302)
+        status, text = self.request("GET", "/login", session=False)
+        self.assertEqual(status, 200)
+        self.assertIn("로그인", text)
+        status, text = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("소스코드 점검", text)
         self.assertIn("개인정보 노출 점검", text)
         self.assertNotIn("<script>", text)
 
     def test_local_api_guard(self):
-        self.assertEqual(self.request("GET", "/api/bootstrap", session=False)[0], 403)
+        self.assertEqual(self.request("GET", "/api/bootstrap", session=False)[0], 401)
         self.assertEqual(self.request("GET", "/api/bootstrap", host="evil.invalid")[0], 403)
         self.assertEqual(self.request("POST", "/api/settings", {}, csrf=False)[0], 403)
         self.assertEqual(self.request("POST", "/api/settings", {}, origin=False)[0], 403)
 
     def test_external_ip_host_and_explicit_dns_host(self):
         external = f"192.0.2.10:{self.app.server_port}"
-        self.assertEqual(self.request("GET", "/", session=False, host=external)[0], 200)
+        self.assertEqual(self.request("GET", "/login", session=False, host=external)[0], 200)
         self.app.allowed_hostnames.add("security.example.internal")
         try:
-            self.assertEqual(self.request("GET", "/", session=False, host=f"security.example.internal:{self.app.server_port}")[0], 200)
+            self.assertEqual(self.request("GET", "/login", session=False, host=f"security.example.internal:{self.app.server_port}")[0], 200)
         finally:
             self.app.allowed_hostnames.remove("security.example.internal")
 

@@ -117,7 +117,7 @@ class Manager:
             self.jobs[identifier].update(copy.deepcopy(patch))
             atomic_json(DATA / "reports" / (identifier + ".json"), self.jobs[identifier])
 
-    def create(self, body, settings):
+    def create(self, body, settings, actor=None):
         options = clean_options(body, settings)
         with self.lock:
             active = sum(j["status"] in ("queued", "running", "analyzing") for j in self.jobs.values())
@@ -127,6 +127,7 @@ class Manager:
             combined = options["kind"] == "privacy" and options["privacy_target"] == "both"
             display_target = ("업로드 소스 + " + options["site_url"]) if combined else options.get("source_path", options.get("site_url"))
             job = {"id": identifier, "kind": options["kind"], "status": "queued", "created_at": now(), "finished_at": None,
+                   "created_by": actor,
                    "target_name": options["target_name"], "target": display_target,
                    "privacy_target": options["privacy_target"] if options["kind"] == "privacy" else None,
                    "skills": options["skills"], "active_scan": options["active_scan"], "checks": [], "findings": [], "warnings": [],

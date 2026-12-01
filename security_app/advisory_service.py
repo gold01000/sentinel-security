@@ -74,7 +74,7 @@ def extract_text(raw, name):
         raise ValueError("PDF 또는 UTF-8 텍스트 파일만 지원합니다.") from e
 
 
-def create(body):
+def create(body, actor=None):
     name = str(body.get("name") or "붙여 넣은 권고문")[:200]
     if body.get("data"):
         try:
@@ -91,7 +91,8 @@ def create(body):
     if "\x00" in text or len(re.sub(r"\s", "", text)) < 20:
         raise ValueError("권고문 내용을 찾을 수 없습니다. PDF 또는 UTF-8 텍스트를 확인하세요.")
     record = adv.parse_advisory(text, name)
-    record.update(id=secrets.token_hex(12), created_at=adv.now(), confirmed=False, statuses={}, assessment=None)
+    record.update(id=secrets.token_hex(12), created_at=adv.now(), created_by=actor, confirmed=False, statuses={},
+                  assessment=None)
     return save(record)
 
 
@@ -189,7 +190,7 @@ def assess(identifier, collect=True):
     return save(record)
 
 
-def set_status(identifier, body):
+def set_status(identifier, body, actor=None):
     record = load(identifier)
     key, status = str(body.get("key", "")), str(body.get("status", ""))
     if status not in ACTION_STATUSES or status == "verified":
@@ -200,7 +201,7 @@ def set_status(identifier, body):
     note = str(body.get("note", "")).strip()[:1000]
     if status == "exception" and not note:
         raise ValueError("예외 처리에는 사유를 입력하세요.")
-    record.setdefault("statuses", {})[key] = {"status": status, "note": note, "updated_at": adv.now()}
+    record.setdefault("statuses", {})[key] = {"status": status, "note": note, "updated_at": adv.now(), "by": actor}
     record["assessment"]["summary"] = adv.summarize(results, record["statuses"])
     return save(record)
 
@@ -220,15 +221,15 @@ def report_csv(identifier):
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow(["권고문", "권고일", "CVE", "제품", "자산", "위치", "현재 버전", "판정", "근거", "목표 버전",
-                "조치 상태", "메모", "상태 변경 시각", "판정 시각"])
+                "조치 상태", "메모", "변경자", "상태 변경 시각", "판정 시각"])
     for r in results:
         st = record.get("statuses", {}).get(adv.result_key(r), {})
         default = "-" if r["status"] in ("patched", "not_affected") else "조치 전"
         w.writerow([record["title"], record.get("date", ""), " ".join(r["cves"]), r["product_label"], r["asset"],
                     r["location"], r["version"], adv.STATUS_LABELS[r["status"]], r["reason"], r["target"],
-                    ACTION_STATUSES.get(st.get("status"), default), st.get("note", ""), st.get("updated_at", ""),
+                    ACTION_STATUSES.get(st.get("status"), default), st.get("note", ""), st.get("by") or "", st.get("updated_at", ""),
                     record["assessment"]["assessed_at"]])
     if not results:
         w.writerow([record["title"], record.get("date", ""), " ".join(record.get("cves", [])), "", "", "", "",
-                    "판정 전", "", "", "", "", "", ""])
+                    "판정 전", "", "", "", "", "", "", ""])
     return ("﻿" + out.getvalue()).encode("utf-8")

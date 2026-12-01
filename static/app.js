@@ -72,7 +72,7 @@ function markdownToHTML(value) {
 }
 
 const ACTIVE = new Set(['queued', 'running', 'analyzing']);
-const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', advisory:'보안권고 대응', settings:'설정'};
+const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', advisory:'보안권고 대응', users:'사용자 관리', settings:'설정'};
 const checkCoverage = {
   'implementing-semgrep-for-custom-sast-rules': ['SQL 문자열 보간', 'shell=True 명령 실행', 'JWT 서명 검증 비활성화', 'TLS 인증서 검증 비활성화', 'eval 동적 코드 실행', 'HTML 직접 삽입', 'React raw HTML 삽입', 'Node TLS 검증 비활성화'],
   'implementing-secret-scanning-with-gitleaks': ['API 키·토큰·비밀번호 패턴', '개인키와 인증서 비밀정보', '현재 소스 파일', '선택 시 Git 커밋 이력'],
@@ -116,6 +116,7 @@ async function api(path, body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
+  if (response.status === 401) { location.replace('/login'); throw new Error('로그인이 필요합니다.'); }
   let data;
   try { data = await response.json(); } catch { throw new Error('서버 응답을 읽지 못했습니다. 연결 상태를 확인하세요.'); }
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -148,6 +149,7 @@ function renderSkills() {
 
 function setView(view) {
   if (!labels[view]) return;
+  if (['settings','users'].includes(view) && state.user?.role !== 'admin') return;
   state.view = view;
   state.severity = 'all'; state.search = '';
   document.querySelectorAll('[data-view]').forEach((el) => {
@@ -155,9 +157,16 @@ function setView(view) {
     if (el.getAttribute('role') === 'tab') el.setAttribute('aria-selected', String(el.dataset.view === view));
   });
   $('breadcrumb-title').textContent = labels[view];
-  $('scan-workspace').classList.toggle('hidden', ['settings','advisory'].includes(view));
+  $('scan-workspace').classList.toggle('hidden', ['settings','advisory','users'].includes(view));
   $('settings-view').classList.toggle('hidden', view !== 'settings');
   $('advisory-view').classList.toggle('hidden', view !== 'advisory');
+  $('users-view').classList.toggle('hidden', view !== 'users');
+  if (view === 'users') {
+    $('page-title').textContent = '누가 무엇을 할 수 있는지 관리하세요.';
+    $('page-description').textContent = '계정과 역할을 관리하고, 로그인과 변경 작업의 감사 기록을 확인합니다.';
+    usersOpen();
+    return;
+  }
   if (view === 'advisory') {
     $('page-title').textContent = '보안권고, 받은 날 바로 대응하세요.';
     $('page-description').textContent = '권고문에서 영향 버전을 추출해 이 서버와 등록 자산에 해당하는지 판정하고, 조치 계획과 이행 현황을 관리합니다.';
@@ -348,7 +357,7 @@ function updateStartButton() {
 }
 
 function renderHistory() {
-  $('history-list').innerHTML = state.jobs.length ? state.jobs.slice(0,7).map((j) => `<button class="history-item" data-job="${escapeHTML(j.id)}"><span class="history-indicator ${escapeHTML(j.status)}"></span><span><strong>${escapeHTML(j.target_name)} · ${escapeHTML(labels[j.kind])}</strong><small>${escapeHTML(formatTime(j.created_at))} · ${escapeHTML(statusLabels[j.status]||j.status)}</small></span></button>`).join('') : '<p class="history-empty">첫 점검을 시작하면<br>이곳에 기록이 쌓입니다.</p>';
+  $('history-list').innerHTML = state.jobs.length ? state.jobs.slice(0,7).map((j) => `<button class="history-item" data-job="${escapeHTML(j.id)}"><span class="history-indicator ${escapeHTML(j.status)}"></span><span><strong>${escapeHTML(j.target_name)} · ${escapeHTML(labels[j.kind])}</strong><small>${escapeHTML(formatTime(j.created_at))} · ${escapeHTML(statusLabels[j.status]||j.status)}${j.created_by ? ' · ' + escapeHTML(j.created_by) : ''}</small></span></button>`).join('') : '<p class="history-empty">첫 점검을 시작하면<br>이곳에 기록이 쌓입니다.</p>';
 }
 
 function formatTime(value) { return new Date(value).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
@@ -489,11 +498,22 @@ async function poll() {
   finally { state.fetching = false; }
 }
 
+function applyUser() {
+  const u = state.user;
+  document.body.classList.remove('role-viewer','role-operator','role-admin');
+  document.body.classList.add('role-' + u.role);
+  $('user-name').textContent = u.display_name || u.username;
+  $('user-role').textContent = u.role_label;
+  $('user-avatar').textContent = (u.display_name || u.username).slice(0,1).toUpperCase();
+  $('pw-username').value = u.username;
+}
+
 async function boot() {
   $('start-scan').disabled = true;
   try {
     const data = await api('/api/bootstrap');
-    Object.assign(state,{settings:data.settings,skills:data.skills,tools:data.tools,jobs:data.jobs,csrf:data.csrf,booted:true});
+    Object.assign(state,{settings:data.settings,skills:data.skills,tools:data.tools,jobs:data.jobs,csrf:data.csrf,user:data.user,roles:data.roles,booted:true});
+    applyUser();
     $('source-path').value = '';
     $('site-url').value = state.settings.site_url;
     $('use-llm').checked = Boolean(state.settings.llm_enabled);
@@ -537,6 +557,16 @@ $('refresh-history').addEventListener('click',()=>refreshHistory().catch((e)=>to
 $('cancel-scan').addEventListener('click',async()=>{ const job=state.currentJobs[state.view]; if(!job)return;try{const data=await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`,{});toast(data.message);}catch(e){toast(e.message,true);} });
 $('show-playbooks').addEventListener('click',()=>{ $('playbooks-list').innerHTML=state.skills.map((s)=>`<a class="playbook-item" href="${escapeHTML(s.url)}" target="_blank" rel="noopener noreferrer"><div>${escapeHTML(s.name)}<small>${escapeHTML(s.id)}</small></div><span>↗</span></a>`).join('');$('playbooks-dialog').showModal(); });
 document.querySelector('.tabs').addEventListener('keydown',(event)=>{ const tabs=[...document.querySelectorAll('.tab')];const index=tabs.indexOf(document.activeElement);if(index<0)return;let next;if(event.key==='ArrowRight')next=(index+1)%tabs.length;if(event.key==='ArrowLeft')next=(index+tabs.length-1)%tabs.length;if(next!==undefined){event.preventDefault();tabs[next].focus();setView(tabs[next].dataset.view);} });
+$('user-chip').addEventListener('click',(event)=>{ event.stopPropagation(); const open=$('user-dropdown').classList.toggle('hidden'); $('user-chip').setAttribute('aria-expanded',String(!open)); });
+document.addEventListener('click',(event)=>{ if(!event.target.closest('.user-menu')) $('user-dropdown').classList.add('hidden'); });
+$('logout').addEventListener('click',async()=>{ try{ await api('/api/logout',{}); }catch(e){ /* session may already be gone */ } location.replace('/login'); });
+$('open-password').addEventListener('click',()=>{ $('user-dropdown').classList.add('hidden'); $('password-form').reset(); $('pw-username').value=state.user?.username||''; $('pw-error').textContent=''; $('password-dialog').showModal(); });
+$('password-form').addEventListener('submit',async(event)=>{
+  event.preventDefault();
+  if($('pw-new').value!==$('pw-confirm').value){ $('pw-error').textContent='새 비밀번호 확인이 일치하지 않습니다.'; return; }
+  try{ await api('/api/me/password',{current:$('pw-current').value,new:$('pw-new').value}); $('password-dialog').close(); toast('비밀번호를 변경했습니다. 다른 기기의 로그인은 종료됩니다.'); }
+  catch(e){ $('pw-error').textContent=e.message; }
+});
 boot();
 
 $('discover-api').addEventListener('click', async () => {

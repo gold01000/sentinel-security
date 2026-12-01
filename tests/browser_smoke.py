@@ -26,8 +26,19 @@ def main():
             page = browser.new_page(viewport={"width": 1440, "height": 1100}, device_scale_factor=1)
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.on("console", lambda m: violations.append(m.text) if m.type == "error" and "Content Security Policy" in m.text else None)
-            page.goto(f"http://127.0.0.1:{app.server_port}")
+            base = f"http://127.0.0.1:{app.server_port}"
+            page.goto(base)
+            assert page.url.endswith("/login"), page.url
+            page.screenshot(path=str(output / "login.png"))
+            page.fill("#login-username", "wbadmin")
+            page.fill("#login-password", "wrong-password-x")
+            page.click("#login-submit")
+            page.wait_for_selector("#login-error:has-text('올바르지 않습니다')")
+            page.fill("#login-password", WorkbenchTests.admin_password)
+            page.click("#login-submit")
+            page.wait_for_url(base + "/")
             page.wait_for_selector(".skill-option")
+            assert page.locator("#user-name").inner_text() == "테스트 관리자"
             assert page.locator(".skill-option").count() == 7
             page.screenshot(path=str(output / "source-desktop.png"), full_page=True)
             assert page.locator("#folder-upload").count() == 1
@@ -135,10 +146,42 @@ def main():
             assert page.locator("#setting-base-url").is_visible()
             page.locator(".breadcrumb-home").click()
             assert page.locator("#tab-source").is_visible()
+
+            # User management: create a viewer, then confirm the viewer cannot see admin or scan controls.
+            page.set_viewport_size({"width": 1440, "height": 1100})
+            page.locator("#side-nav [data-view='source']").click()
+            page.locator(".nav-item[data-view='users']").click()
+            page.wait_for_selector(".users-table")
+            page.fill("#new-username", "smoke-viewer")
+            page.fill("#new-display", "열람 사용자")
+            page.select_option("#new-role", "viewer")
+            page.click("#create-user")
+            page.wait_for_selector("#temp-password:has-text('smoke-viewer')")
+            temp = page.locator("#temp-password").inner_text().split(" · ")[1]
+            page.wait_for_selector("#audit-table td:has-text('사용자 추가')")
+            page.screenshot(path=str(output / "users-desktop.png"), full_page=True)
+            page.click("#user-chip")
+            page.click("#logout")
+            page.wait_for_url(base + "/login")
+            page.fill("#login-username", "smoke-viewer")
+            page.fill("#login-password", temp)
+            page.click("#login-submit")
+            page.wait_for_selector("#change-panel:not(.hidden)")
+            page.fill("#change-current", temp)
+            page.fill("#change-new", "viewer-new-pass-9")
+            page.fill("#change-confirm", "viewer-new-pass-9")
+            page.click("#change-form button[type=submit]")
+            page.wait_for_url(base + "/")
+            page.wait_for_selector(".skill-option")
+            assert not page.locator("#start-scan").is_visible()
+            assert not page.locator(".nav-item[data-view='settings']").is_visible()
+            assert not page.locator(".nav-item[data-view='users']").is_visible()
+            assert page.locator("#user-role").inner_text() == "열람자"
+            page.screenshot(path=str(output / "viewer-desktop.png"), full_page=True)
             browser.close()
         assert not errors, errors
         assert not violations, violations
-        print("PASS: tabs, folder picker, ZIP upload, models, saved settings, privacy/LLM, web probes, AI/MCP, filtering, details, JSON export, mobile layout")
+        print("PASS: tabs, folder picker, ZIP upload, models, saved settings, privacy/LLM, web probes, AI/MCP, filtering, details, JSON export, mobile layout, login, user management, viewer role")
         print("Screenshots:", output.resolve())
     finally:
         WorkbenchTests.tearDownClass()
