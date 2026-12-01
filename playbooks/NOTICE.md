@@ -17,3 +17,10 @@ LLM에는 선택한 스킬의 역할과 원본 절차 제목, 마스킹한 검�
 `auditing-single-file-web-tools/SKILL.md`는 위 저장소의 원문이 아니라 Sentinel이 직접 작성한 문서입니다.
 라이브러리 취약점 시그니처는 retire.js DB(Apache-2.0)를 사용하며 출처·커밋·해시는
 `rules/retire/SOURCE.md`에 기록했습니다.
+
+## Cloudflare security-audit skill
+
+`security_app/finding_review.py`의 LLM 판정 기준은 https://github.com/cloudflare/security-audit-skill
+(commit c1c8a8c1471069fb0e188eeaff69b8e8db6564a8, MIT License, Copyright (c) 2025-2026 Cloudflare, Inc.)의
+판정 원칙(경계·결과 요구, confirmed/needs_validation/rejected, 심각도 기준, 안티패턴)을 요약·번역해 사용합니다.
+원문 파일과 6단계 다중 에이전트 워크플로는 포함하지 않습니다.

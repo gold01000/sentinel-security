@@ -10,7 +10,7 @@ from .catalog import CATALOG, BOLA, BOPLA, PRIVACY, TRIAGE
 from .network import validate_url, scoped_url
 from .storage import DATA, atomic_json, resolve_source
 from .scanning import Scan, Cancelled, redact_tree
-from . import llm
+from . import finding_review, llm
 
 
 def now():
@@ -146,6 +146,22 @@ class Manager:
         try:
             self.update(identifier, {"status": "running"})
             scan.run()
+            if options["use_llm"] and options["kind"] == "source" and finding_review.candidates(scan.findings):
+                scan.checkpoint()
+                self.update(identifier, {"status": "analyzing", "review": {"status": "running"},
+                                         "message": "LLM이 코드 발견 항목을 주변 코드와 함께 판정하고 있습니다."})
+                try:
+                    summary = finding_review.review(
+                        settings, scan.findings, options["source_path"], scan.secrets,
+                        complete=lambda system, user: llm.complete(settings, system, user),
+                        checkpoint=scan.checkpoint,
+                        progress=lambda i, n: self.update(identifier, {
+                            "message": f"LLM이 코드 발견 항목을 판정하고 있습니다 ({i}/{n})."}))
+                except Cancelled:
+                    raise
+                except Exception as e:
+                    summary = {"status": "failed", "error": redact_tree(str(e), scan.secrets)[:300]}
+                self.update(identifier, {"findings": scan.findings, "review": summary})
             if options["use_llm"]:
                 scan.checkpoint()
                 self.update(identifier, {"status": "analyzing", "message": "마스킹한 결과를 Open WebUI에서 검토하고 있습니다."})
