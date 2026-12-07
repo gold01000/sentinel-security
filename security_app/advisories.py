@@ -31,7 +31,9 @@ KNOWN_PRODUCTS = {
     "sudo": ("sudo", r"\bsudo\b", []),
 }
 OPS = {"이상": ">=", "초과": ">", "미만": "<", "이하": "<="}
-VERSION_TOKEN = r"\d+(?:\.\d+)*[a-z]?\d*"
+# OpenSSL-style letter suffixes (1.1.1zj, 1.0.2zs) and pre/post tags (9.8p1, 2.0rc1) are kept.
+VERSION_TOKEN = r"\d+(?:\.\d+)*(?:[a-z]{1,3}\d*(?![a-z]))?"
+PRERELEASE_RE = re.compile(r"^(?:alpha|beta|rc|dev|pre|a(?=\d)|b(?=\d))")
 VER_EXPR_RE = re.compile(rf"({VERSION_TOKEN})\s*(이상|초과|미만|이하)?")
 VERSION_CELL_RE = re.compile(rf"^(?:{VERSION_TOKEN})(?:\s*(?:이상|초과|미만|이하))?(?:\s*,?\s*(?:{VERSION_TOKEN})\s*(?:이상|초과|미만|이하))?$")
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}")
@@ -50,8 +52,14 @@ def vparts(value):
     """Split a version into comparable parts: numbers compare numerically, text after."""
     value = str(value).strip().lstrip("vV")
     parts = []
-    for token in re.findall(r"\d+|[a-z]+", value.lower()):
-        parts.append((0, int(token)) if token.isdigit() else (-1, token))
+    for m in re.finditer(r"\d+|[a-z]+", value.lower()):
+        token = m.group(0)
+        if token.isdigit():
+            parts.append((0, int(token)))
+        elif PRERELEASE_RE.match(value.lower()[m.start():]):
+            parts.append((-1, token))  # 2.0rc1 < 2.0
+        else:
+            parts.append((1, token))  # OpenSSL 1.1.1zk > 1.1.1zj > 1.1.1, OpenSSH 9.8p1 > 9.8
     return parts
 
 
@@ -81,7 +89,7 @@ def upstream_version(raw):
     """Extract an upstream-looking version from package or banner strings."""
     text = str(raw or "").strip()
     text = re.sub(r"^\d+:", "", text)  # dpkg epoch
-    m = re.search(r"\d+(?:\.\d+)+(?:p\d+)?|\d+", text)
+    m = re.search(r"\d+(?:\.\d+)+(?:[a-z]{1,3}\d*(?![a-z]))?|\d+", text)
     return m.group(0) if m else ""
 
 
@@ -159,8 +167,11 @@ def edit_distance(a, b):
 
 def typo_hints(text):
     hints = []
+    known = {w for _, _, words in KNOWN_PRODUCTS.values() for w in words}
     for word in set(re.findall(r"[A-Za-z][A-Za-z.]{2,}", text or "")):
         low = word.lower()
+        if low in known:  # OpenSSL is not a typo of OpenSSH
+            continue
         for key, (name, _, words) in KNOWN_PRODUCTS.items():
             for w in words:
                 if low != w and len(w) >= 4 and edit_distance(low, w) == 1:
@@ -201,7 +212,8 @@ def parse_table_lines(lines, default_label=""):
             a = line.find("영향")
             f = line.find("패치 버전") if "패치 버전" in line else line.find("수정 버전")
             header_pos = (a, f if f > 0 else a + 25)
-            label_cols = [c for c in split_columns(line[:a]) if c[1] not in ("제품", "제품명")]
+            label_cols = [c for c in split_columns(line[:a]) if c[1] not in ("제품", "제품명")
+                          and not re.search(r"CVE|번호|구분|^No\.?$", c[1], re.I)]
             if label_cols:
                 default_label = " ".join(c[1] for c in label_cols)
             continue
@@ -265,6 +277,24 @@ def parse_table_lines(lines, default_label=""):
     return rows, default_label
 
 
+def tidy_rows(rows, product_label):
+    """Collapse rows repeated per CVE and drop fixed-only rows already covered by complete rows."""
+    covered = {f for r in rows if r["affected"] for f in r["fixed"]}
+    out, seen = [], set()
+    for r in rows:
+        if not r["affected"] and len(r["fixed"]) > 1 and set(r["fixed"]) <= covered:
+            continue  # e.g. a merged note cell beside "3.5.10 이상 / 4.0.4 이상 / 4.1.1 이상"
+        label = r["label"] or product_label
+        if label.lower() == (product_label or "").lower():
+            label = product_label
+        ident = (label, re.sub(r"\s+", " ", r["affected"]).strip(), tuple(r["fixed"]))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        out.append({"label": label, "affected": r["affected"], "fixed": ", ".join(r["fixed"])})
+    return out
+
+
 def parse_advisory(text, source_name=""):
     """Parse cleaned advisory text into a structured, reviewable record."""
     text = clean_text(text)
@@ -322,9 +352,8 @@ def parse_advisory(text, source_name=""):
             key = product_key(r["label"]) or fallback_key
             by_key.setdefault(key, []).append(r)
         for key, krows in by_key.items():
-            record["products"].append({"key": key, "label": KNOWN_PRODUCTS[key][0] if key in KNOWN_PRODUCTS else krows[0]["label"],
-                                       "cves": cves, "rows": [{"label": r["label"], "affected": r["affected"],
-                                                                "fixed": ", ".join(r["fixed"])} for r in krows]})
+            plabel = KNOWN_PRODUCTS[key][0] if key in KNOWN_PRODUCTS else krows[0]["label"]
+            record["products"].append({"key": key, "label": plabel, "cves": cves, "rows": tidy_rows(krows, plabel)})
         if not rows:
             # Fixed-version lists without a table (e.g. "업스트림 수정 버전 2.50.2, 2.51.3 ...").
             source = summary_text or " ".join(summary)

@@ -91,6 +91,33 @@ FIXED_ONLY = """                   Git 저장소 복제 취약점 보안 업데�
 """
 
 
+# CVE column beside a product column; rows repeat per CVE and the CVE cell is vertically centred.
+OPENSSL = """OpenSSL 보안 업데이트 권고
+                                                                                [ 2026.12.4 ]
+➊ 취약점 내용
+        CVE 번호                                  취약점 내용                                심각도ㆍ평가 기준
+     CVE-2026-84786     NULL 포인터 역참조                                        CVSS3.1 7.5 (High)
+     CVE-2026-35190     Out-of-bounds Read                                       CVSS3.1 5.3 (Medium)
+➋ 영향받는 버전 및 패치버전
+
+        CVE 번호              제품명                   영향받는 버전                       패치 버전
+                                               1.0.2 이상 1.0.2zs 이하             1.0.2zt 이상
+                                               1.1.1 이상 1.1.1zj 이하             1.1.1zk 이상
+     CVE-2026-84786                             3.5.0 이상 3.5.9 이하              3.5.10 이상
+                           OpenSSL              4.0.0 이상 4.0.3 이하               4.0.4 이상
+                                                       4.1.0                    4.1.1 이상
+                                                                                3.5.10 이상
+                                         TLS 1.3 Suite B 설정 지원 영향 버전
+     CVE-2026-35190                                                             4.0.4 이상
+                                          (3.5.9 이하 / 4.0.3 이하 / 4.1.0 등)
+                                                                                4.1.1 이상
+                                               3.5.0 이상 3.5.9 이하                3.5.10 이상
+                                               4.0.0 이상 4.0.3 이하                4.0.4 이상
+➌ 참고사이트
+  • https://openssl-library.org/news/vulnerabilities/
+"""
+
+
 def find(record, key):
     return next(p for p in record["products"] if p["key"] == key)
 
@@ -140,6 +167,15 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(any("통보" in a["text"] for a in r["actions"]))
         self.assertTrue(any("2.52.1" in a["text"] for a in r["actions"]))
         self.assertNotIn("ncti", r["text"])
+
+
+    def test_cve_column_table_with_letter_versions(self):
+        r = adv.parse_advisory(OPENSSL, "openssl.pdf")
+        ossl = find(r, "openssl")
+        self.assertEqual(len(r["products"]), 1)
+        self.assertEqual([x["fixed"] for x in ossl["rows"]], ["1.0.2zt", "1.1.1zk", "3.5.10", "4.0.4", "4.1.1"])
+        self.assertEqual({x["label"] for x in ossl["rows"]}, {"OpenSSL"})  # not the "CVE 번호" header
+        self.assertFalse(any("오타" in w["message"] for w in r["warnings"]))  # OpenSSL is not OpenSSH
 
 
 class MatchTests(unittest.TestCase):
@@ -200,6 +236,21 @@ class MatchTests(unittest.TestCase):
         self.assertLess(adv.vcmp("9.9", "9.10"), 0)
         self.assertEqual(adv.vcmp("16.16", "16.16.0"), 0)
 
+
+    def test_letter_suffix_versions(self):
+        self.assertLess(adv.vcmp("1.1.1", "1.1.1zj"), 0)
+        self.assertLess(adv.vcmp("1.1.1zj", "1.1.1zk"), 0)
+        self.assertLess(adv.vcmp("1.1.1zk", "1.1.2"), 0)
+        self.assertLess(adv.vcmp("9.8", "9.8p1"), 0)
+        self.assertLess(adv.vcmp("2.0rc1", "2.0"), 0)
+        self.assertEqual(adv.upstream_version("1.1.1w-0+deb11u1"), "1.1.1w")
+        self.assertEqual(adv.upstream_version("3.0.13-0ubuntu3.6"), "3.0.13")
+        r = adv.parse_advisory(OPENSSL, "openssl.pdf")
+        self.assertEqual(self.check(r, "openssl", "1.1.1w")["status"], "affected")
+        self.assertEqual(self.check(r, "openssl", "1.1.1zk")["status"], "patched")
+        self.assertEqual(self.check(r, "openssl", "1.0.2zs")["status"], "affected")
+        self.assertEqual(self.check(r, "openssl", "3.5.9")["status"], "affected")
+        self.assertEqual(self.check(r, "openssl", "4.1.1")["status"], "patched")
 
 class ServiceTests(unittest.TestCase):
     @classmethod
