@@ -26,7 +26,8 @@ from security_app.catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTES
 from security_app import auth, llm
 from security_app.guide_prompts import profile
 from security_app.network import scoped_url, fetch
-from security_app.scanning import redact, Scan, Cancelled
+from security_app import client_bundle as bundle_audit
+from security_app.scanning import redact, Scan, Cancelled, PII_PATTERNS, luhn, script_lines, semgrep_excludes
 from security_app.storage import prepare, upload_zip, upload_folder, resolve_source, DEFAULT_SETTINGS, DATA
 from security_app.server import Server, merge_settings
 
@@ -280,6 +281,55 @@ class WorkbenchTests(unittest.TestCase):
         clean = redact(text, ["private-token-for-test"])
         for raw in ["synthetic@example.test", "010-1234-5678", "900101-1234567", "not-a-real-password", "abcdefghi", "private-token-for-test", "query-test-secret"]:
             self.assertNotIn(raw, clean)
+
+    def test_card_pattern_ignores_float_constants(self):
+        card = next(x[2] for x in PII_PATTERNS if x[0] == "CREDIT_CARD")
+        self.assertTrue(card.search("카드 4111 1111 1111 1111."))
+        for code in ["r=255+i*(-4.387332384609988*i", "x=-660635669420364e-19*a", "id=a4111111111111111"]:
+            self.assertFalse(any(luhn(m.group()) for m in card.finditer(code)), code)
+
+    def test_html_script_lines_keep_line_numbers(self):
+        lib = "!function(){" + "a;" * 2000 + "}();"
+        page = ("<html>\n<body>\n<script>\nconst box = document.body;\nbox.innerHTML = location.hash;\n</script>\n"
+                f"<script>{lib}</script>\n<script type=\"text/plain\">not code</script>\n</html>")
+        units, _ = bundle_audit.extract("page.html", page)
+        lines, kept, skipped = script_lines(units[0])
+        self.assertEqual((kept, skipped), (1, 1))
+        self.assertEqual(lines[4], "box.innerHTML = location.hash;")  # line 5 as in the HTML
+        self.assertNotIn("not code", "\n".join(lines))
+        self.assertNotIn("a;a;", "\n".join(lines))
+
+    def test_semgrep_does_not_exclude_upload_parent(self):
+        upload = pathlib.Path(TEST_ROOT.name) / ".security-data" / "uploads" / "x"
+        self.assertNotIn(".security-data", semgrep_excludes(upload))
+        self.assertNotIn("build", semgrep_excludes(pathlib.Path(TEST_ROOT.name) / "build" / "app"))
+        self.assertIn(DATA.name, semgrep_excludes(DATA.parent))
+        self.assertIn("node_modules", semgrep_excludes(upload))
+
+    def test_toolbar_tools_list_is_not_agent_code(self):
+        with tempfile.TemporaryDirectory(dir=self.source) as td:
+            pathlib.Path(td, "editor.html").write_text("<script>\nconst TOOLS = [['select', 'V'], ['text', 'T']];\n</script>\n")
+            scan = Scan({}, {"kind": "source", "source_path": td, "skills": [AGENT_TOOLS]}, {}, lambda p: None, threading.Event())
+            scan.stage(AGENT_TOOLS, scan.agent_tool_security)
+            self.assertEqual(scan.checks[0]["status"], "not_applicable")
+            pathlib.Path(td, "agent.py").write_text("tools = [lookup]\nclient.chat.completions.create(tools=tools)\n")
+            scan = Scan({}, {"kind": "source", "source_path": td, "skills": [AGENT_TOOLS]}, {}, lambda p: None, threading.Event())
+            scan.stage(AGENT_TOOLS, scan.agent_tool_security)
+            self.assertEqual(scan.checks[0]["status"], "completed")
+
+    def test_privacy_reports_size_limit_separately(self):
+        with tempfile.TemporaryDirectory(dir=self.source) as td:
+            pathlib.Path(td, "big.html").write_text("x" * 64 + "\nsynthetic@example.test\n")
+            scan = Scan({}, {"kind": "source", "source_path": td, "skills": [PRIVACY]}, {}, lambda p: None, threading.Event())
+            with patch("security_app.scanning.MAX_FILE_BYTES", 32):
+                scan.stage(PRIVACY, scan.privacy_files)
+            check = scan.checks[0]
+            self.assertEqual(check["status"], "partial")
+            self.assertIn("제한 초과로 1개 미검사", check["message"])
+            scan = Scan({}, {"kind": "source", "source_path": td, "skills": [PRIVACY]}, {}, lambda p: None, threading.Event())
+            scan.stage(PRIVACY, scan.privacy_files)
+            self.assertEqual(scan.checks[0]["status"], "completed")
+            self.assertEqual(len(scan.findings), 1)
 
     def test_privacy_file_job_and_persisted_report(self):
         code, created = self.request("POST", "/api/jobs", {"kind": "privacy", "source_path": str(self.source), "skills": [PRIVACY]})

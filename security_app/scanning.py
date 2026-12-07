@@ -28,8 +28,10 @@ from .storage import DATA, ROOT, resolve_source
 MAX_FINDINGS = 1000
 ZAP_LOCK = threading.Lock()
 MAX_FILES = 5000
-MAX_FILE_BYTES = 2 * 1024 * 1024
-MAX_TOTAL_BYTES = 50 * 1024 * 1024
+# Single-file HTML tools often inline libraries and payloads; match client_bundle/dev_rules (30 MB).
+MAX_FILE_BYTES = 30 * 1024 * 1024
+MAX_TOTAL_BYTES = 200 * 1024 * 1024
+HTML_SUFFIXES = {".html", ".htm", ".xhtml"}
 SEMGREP_REGISTRY = DATA / "rules" / "semgrep" / "registry.yaml"
 SOURCE_LANGUAGES = {
     ".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
@@ -68,7 +70,8 @@ PII_PATTERNS = [
     ("EMAIL", "이메일", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("KR_PHONE", "국내 전화번호", re.compile(r"(?<!\d)(?:\+82[- .]?1[016789]|01[016789])[- .]?\d{3,4}[- .]?\d{4}(?!\d)")),
     ("KR_ID", "주민·외국인등록번호 형식", re.compile(r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[- ]?[1-8]\d{6}(?!\d)")),
-    ("CREDIT_CARD", "카드번호 형식", re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")),
+    # Not part of a decimal, exponent or identifier: minified libraries are full of long float constants.
+    ("CREDIT_CARD", "카드번호 형식", re.compile(r"(?<![A-Za-z0-9_.])(?:\d[ -]?){12,18}\d(?!\d|\.\d|[eE][-+]?\d)")),
 ]
 
 
@@ -296,16 +299,45 @@ class Scan:
         binary = self.require("semgrep")
         source = resolve_source(self.options["source_path"])
         configs, supported, registry = self.semgrep_configs()
-        cmd = [binary, "scan", "--json", "--metrics=off", "--timeout", "10", "--max-target-bytes", str(MAX_FILE_BYTES)]
+        cmd = [binary, "scan", "--json", "--metrics=off", "--no-git-ignore", "--timeout", "10",
+               "--max-target-bytes", str(MAX_FILE_BYTES)]
         for config in configs:
             cmd += ["--config", str(config)]
-        for directory in sorted(EXCLUDED_DIRS):
+        for directory in semgrep_excludes(source):
             cmd += ["--exclude", directory]
         cmd.append(str(source))
         code, text, err = self.command(cmd, timeout=1800)
         if code not in (0, 1):
             raise ValueError(f"Semgrep 실행 실패 (종료 코드 {code}). " + redact(err, self.secrets)[:250])
         data = json.loads(text)
+        self.semgrep_findings(data, source)
+        html_note, html_units, html_errors = self.semgrep_html(binary, configs, source)
+        scanned = data.get("paths", {}).get("scanned", [])
+        count = len(scanned)
+        self.stats["files_scanned"] = max(self.stats["files_scanned"], count)
+        present = self.source_languages(source)
+        checked = {lang: n for lang, n in present.items() if lang in supported}
+        missing = {lang: n for lang, n in present.items() if lang not in supported}
+        rules = "로컬 기본 규칙 8개" + (f" + semgrep-rules {registry.get('rules', '?')}개 ({str(registry.get('commit', ''))[:12]})"
+                                       if registry else " (공개 규칙 미설치: scripts/install_rules.py semgrep)")
+        langs = ", ".join(f"{LANGUAGE_LABELS.get(k, k)} {v}" for k, v in sorted(checked.items(), key=lambda x: -x[1]))
+        note = (f"{rules}로 {count}개 파일 검사" if count or not html_units else f"{rules}로 검사") + (
+            f" · 언어별 파일: {langs}" if langs else "") + html_note
+        if missing:
+            note += " · 규칙 없는 언어(미검사): " + ", ".join(
+                f"{LANGUAGE_LABELS.get(k, k)} {v}개" for k, v in sorted(missing.items(), key=lambda x: -x[1]))
+        if not count and not html_units and not data.get("errors"):
+            raise Skip("선택한 폴더에 Semgrep 규칙이 지원하는 소스 파일이 없습니다." + (
+                " 규칙 없는 언어: " + ", ".join(LANGUAGE_LABELS.get(k, k) for k in missing) if missing else "") + html_note)
+        errors = len(data.get("errors") or []) + html_errors
+        if errors:
+            raise Partial(note + f". 파싱·시간 제한 오류 {errors}건으로 일부 미검사.")
+        if missing or "제한 초과" in html_note:
+            raise Partial(note + ".")
+        return note + ". 한 파일 안의 흐름만 추적하며 파일 간 데이터 흐름·권한 흐름은 별도 검토가 필요합니다."
+
+    def semgrep_findings(self, data, source, location_of=None):
+        """Record Semgrep results. ``location_of`` maps a scanned path to the label shown to people."""
         for item in data.get("results", []):
             extra = item.get("extra", {})
             meta = extra.get("metadata", {}) or {}
@@ -318,30 +350,80 @@ class Scan:
                     " 참고: " + " ".join(refs) if refs else "")
             self.finding(BY_ENGINE["semgrep"], extra.get("message", "코드 보안 패턴 발견").strip()[:500],
                          {"ERROR": "high", "WARNING": "medium", "INFO": "info"}.get(extra.get("severity"), "medium"),
-                         relative_location(item.get("path", ""), source), semgrep_lines(item, source),
-                         remediation, re.sub(r"^.*?rules\.(?:semgrep\.)?", "", item.get("check_id", "")),
+                         (location_of or (lambda v: relative_location(v, source)))(item.get("path", "")),
+                         semgrep_lines(item, source), remediation,
+                         re.sub(r"^.*?rules\.(?:semgrep\.)?", "", item.get("check_id", "")),
                          item.get("start", {}).get("line"))
-        scanned = data.get("paths", {}).get("scanned", [])
-        count = len(scanned)
-        self.stats["files_scanned"] = max(self.stats["files_scanned"], count)
-        present = self.source_languages(source)
-        checked = {lang: n for lang, n in present.items() if lang in supported}
-        missing = {lang: n for lang, n in present.items() if lang not in supported}
-        rules = "로컬 기본 규칙 8개" + (f" + semgrep-rules {registry.get('rules', '?')}개 ({str(registry.get('commit', ''))[:12]})"
-                                       if registry else " (공개 규칙 미설치: scripts/install_rules.py semgrep)")
-        langs = ", ".join(f"{LANGUAGE_LABELS.get(k, k)} {v}" for k, v in sorted(checked.items(), key=lambda x: -x[1]))
-        note = f"{rules}로 {count}개 파일 검사" + (f" · 언어별 파일: {langs}" if langs else "")
-        if missing:
-            note += " · 규칙 없는 언어(미검사): " + ", ".join(
-                f"{LANGUAGE_LABELS.get(k, k)} {v}개" for k, v in sorted(missing.items(), key=lambda x: -x[1]))
-        if not count and not data.get("errors"):
-            raise Skip("선택한 폴더에 Semgrep 규칙이 지원하는 소스 파일이 없습니다." + (
-                " 규칙 없는 언어: " + ", ".join(LANGUAGE_LABELS.get(k, k) for k in missing) if missing else ""))
-        if data.get("errors"):
-            raise Partial(note + f". 파싱·시간 제한 오류 {len(data['errors'])}건으로 일부 미검사.")
-        if missing:
-            raise Partial(note + ".")
-        return note + ". 한 파일 안의 흐름만 추적하며 파일 간 데이터 흐름·권한 흐름은 별도 검토가 필요합니다."
+
+    def semgrep_html(self, binary, configs, source):
+        """Run Semgrep's JavaScript rules on <script> blocks and decoded payloads inside HTML files.
+
+        Each unit becomes a temporary .js file in which non-script lines are blanked, so reported
+        line numbers equal the original HTML lines. Minified lines (inlined libraries) are blanked too.
+        Returns (note, units scanned, error count).
+        """
+        htmls, too_large, total = [], [], 0
+        for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
+            for name in files:
+                path = pathlib.Path(parent) / name
+                if path.suffix.lower() not in HTML_SUFFIXES or path.is_symlink():
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
+                    too_large.append(str(path.relative_to(source)))
+                    continue
+                total += size
+                htmls.append(path)
+        if not htmls:
+            return (f" · HTML {len(too_large)}개는 {MAX_FILE_BYTES // 1024 // 1024} MB·총량 제한 초과로 제외"
+                    if too_large else ""), 0, 0
+        with tempfile.TemporaryDirectory(prefix="security-semgrep-html-") as td:
+            labels, decoded, libraries = {}, 0, 0
+            for path in htmls:
+                self.checkpoint()
+                label = str(path.relative_to(source))
+                try:
+                    text = path.read_bytes().decode("utf-8", errors="replace")
+                except OSError:
+                    continue
+                units, notes = bundle_audit.extract(label, text)
+                decoded += notes["decoded"]
+                for unit in units:
+                    lines, kept, skipped = script_lines(unit)
+                    libraries += skipped
+                    if not kept:
+                        continue
+                    target = pathlib.Path(td) / f"unit-{len(labels)}.js"
+                    target.write_text("\n".join(lines), encoding="utf-8")
+                    labels[str(target)] = unit.location
+            if not labels:
+                return " · HTML 내장 스크립트 없음", 0, 0
+            cmd = [binary, "scan", "--json", "--metrics=off", "--timeout", "10",
+                   "--max-target-bytes", str(MAX_FILE_BYTES), "--scan-unknown-extensions"]
+            for config in configs:
+                cmd += ["--config", str(config)]
+            cmd.append(td)
+            code, out, err = self.command(cmd, timeout=1800)
+            if code not in (0, 1):
+                raise ValueError(f"Semgrep(HTML 내장 스크립트) 실행 실패 (종료 코드 {code}). " + redact(err, self.secrets)[:250])
+            data = json.loads(out)
+            resolved = {str(pathlib.Path(k).resolve()): v for k, v in labels.items()}
+            self.semgrep_findings(data, td, lambda v: resolved.get(str(pathlib.Path(v).resolve()), labels.get(v, "HTML 내장 스크립트")))
+            scanned = len(data.get("paths", {}).get("scanned", []))
+        errors = data.get("errors") or []
+        note = (f" · HTML {len(htmls)}개의 내장 스크립트 묶음 {scanned}개 검사(압축 해제 {decoded}개"
+                + (f", 압축된 라이브러리 스크립트 {libraries}개 제외 — 라이브러리 취약점은 단일 HTML·JS 도구 점검에서 확인" if libraries else "")
+                + ")")
+        warned = sum(1 for e in errors if e.get("level") != "error")
+        if warned:
+            note += f" · 구문 일부 해석 실패 {warned}건(해당 부분 외에는 검사)"
+        if too_large:
+            note += f" · HTML {len(too_large)}개는 {MAX_FILE_BYTES // 1024 // 1024} MB·총량 제한 초과로 제외"
+        return note, scanned, len(errors) - warned
 
     def gitleaks(self):
         binary = self.require("gitleaks")
@@ -786,7 +868,7 @@ class Scan:
 
     def privacy_files(self):
         source = resolve_source(self.options["source_path"])
-        skipped, total, count, reached = 0, 0, 0, False
+        skipped, too_large, total, count, reached = 0, 0, 0, 0, False
         for parent, dirs, files in os.walk(source, followlinks=False):
             self.checkpoint()
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not (pathlib.Path(parent) / d).is_symlink()
@@ -803,7 +885,7 @@ class Scan:
                 try:
                     size = p.stat().st_size
                     if size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
-                        skipped += 1
+                        too_large += 1
                         continue
                     raw = p.read_bytes()
                     if b"\x00" in raw[:8192]:
@@ -817,9 +899,15 @@ class Scan:
                     skipped += 1
             if reached:
                 break
-        self.stats.update(files_scanned=count, bytes_scanned=total)
-        note = f"UTF-8 텍스트 {count}개 검사 · 바이너리·큰 파일·읽기 오류 등 {skipped}개 제외. 이름·주소 NER 및 Git 이력은 미검사."
-        if skipped or reached:
+        self.stats.update(files_scanned=max(self.stats["files_scanned"], count),
+                          bytes_scanned=max(self.stats["bytes_scanned"], total))
+        note = f"UTF-8 텍스트 {count}개 검사"
+        if too_large:
+            note += f" · {MAX_FILE_BYTES // 1024 // 1024} MB·총량 제한 초과로 {too_large}개 미검사"
+        if skipped:
+            note += f" · 바이너리·비UTF-8·읽기 오류 {skipped}개 제외"
+        note += ". 이름·주소 NER 및 Git 이력은 미검사."
+        if skipped or too_large or reached:
             raise Partial(note + (" 파일 수·총 용량 제한 도달." if reached else ""))
         return note
 
@@ -1143,7 +1231,10 @@ class Scan:
     def agent_tool_security(self):
         files, tool_files = 0, []
         combined = []
-        invocation = re.compile(r"(?i)(call_tool|invoke_tool|tool_calls|execute_tool|function_call|@(?:app\.)?tool|tools\s*=)")
+        invocation = re.compile(r"(?i)(call_tool|invoke_tool|tool_calls|execute_tool|function_call|@(?:app\.)?tool\b)")
+        # A bare "tools = [...]" is common in UI code (toolbars); count it only beside an LLM call.
+        tools_list = re.compile(r"\btools\s*=")
+        llm_call = re.compile(r"(?i)tool_choice|chat\.completions|messages\.create|bind_tools|create_react_agent|AgentExecutor")
         controls = {
             "allowlist": re.compile(r"(?i)(allowlist|allowed_tools|tool_registry|tool_policy)"),
             "schema": re.compile(r"(?i)(jsonschema|inputSchema|model_validate|validate.*arg|schema.*tool)"),
@@ -1152,7 +1243,7 @@ class Scan:
         }
         for _, location, text in self.source_text_files():
             files += 1
-            if invocation.search(text):
+            if invocation.search(text) or (tools_list.search(text) and llm_call.search(text)):
                 tool_files.append(location)
                 combined.append(text[:200000])
         if not tool_files:
@@ -1296,6 +1387,49 @@ class Partial(Exception):
 def severity(value):
     v = str(value or "medium").lower()
     return v if v in SEVERITIES else "medium"
+
+
+def semgrep_excludes(source):
+    """Folder names Semgrep should skip for ``source``.
+
+    Semgrep matches --exclude against the path from the Git root, not from the target, so a name
+    that occurs in the path leading to the source (uploads live in .security-data/uploads/) would
+    drop every file. Such names are left out; the data folder is excluded only when it lies inside.
+    Uploads also need --no-git-ignore, because Sentinel's own .gitignore lists .security-data/.
+    """
+    source = pathlib.Path(source).resolve()
+    names = set(EXCLUDED_DIRS) - set(source.parts)
+    if DATA != source and source in DATA.parents:
+        names.add(DATA.name)
+    return sorted(names)
+
+
+def script_lines(unit):
+    """Lines of hand-written JavaScript in ``unit`` at their original line numbers, others blank.
+
+    Whole <script> blocks that contain minified lines are left out (inlined libraries), because
+    blanking single lines would break the syntax Semgrep needs. Returns (lines, kept, skipped).
+    """
+    text = unit.text
+    lines = [""] * (text.count("\n") + 1)
+    kept = skipped = 0
+    blocks = []
+    if unit.kind == "html":
+        for m in bundle_audit.SCRIPT_RE.finditer(text):
+            kind = bundle_audit.attrs(m.group(1)).get("type", "text/javascript").lower()
+            if kind in ("", "text/javascript", "module", "application/javascript") and m.group(2).strip():
+                blocks.append((bundle_audit.line_of(text, m.start(2)), m.group(2)))
+    else:
+        blocks.append((1, text))
+    for base, body in blocks:
+        body_lines = body.split("\n")
+        if any(len(line) > bundle_audit.MINIFIED_LINE for line in body_lines):
+            skipped += 1
+            continue
+        kept += 1
+        for i, line in enumerate(body_lines):
+            lines[base - 1 + i] = line if i else lines[base - 1 + i] + line
+    return lines, kept, skipped
 
 
 def semgrep_lines(item, source):
