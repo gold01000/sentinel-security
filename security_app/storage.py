@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = pathlib.Path(os.environ.get("SECURITY_DATA_DIR", ROOT / ".security-data")).resolve()
 DEFAULT_SETTINGS = {"base_url": "http://localhost:3000", "api_key": "", "model": "",
                     "llm_enabled": False, "timeout": 120, "max_tokens": 2048,
-                    "source_path": "", "site_url": "", "target_name": "내 프로젝트"}
+                    "source_path": "", "site_url": "", "target_name": "내 프로젝트", "approved_hosts": ""}
 LOCK = threading.RLock()
 
 

@@ -9,6 +9,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import llm
+from .dev_rules import parse_hosts
 from .discovery import discover
 from .catalog import CATALOG, UPSTREAM_COMMIT
 from .jobs import Manager
@@ -34,11 +35,12 @@ class AuthRequired(Exception):
 
 def merge_settings(body, current):
     result = dict(current)
-    for key in ("base_url", "model", "source_path", "site_url", "target_name"):
+    for key in ("base_url", "model", "source_path", "site_url", "target_name", "approved_hosts"):
         if key in body:
             if not isinstance(body[key], str) or len(body[key]) > 2048:
                 raise ValueError("설정 문자열이 올바르지 않습니다: " + key)
             result[key] = body[key].strip()
+    parse_hosts(result["approved_hosts"])
     result["base_url"] = validate_url(result["base_url"]).rstrip("/")
     if urllib.parse.urlsplit(result["base_url"]).query:
         raise ValueError("Open WebUI 기본 URL에는 쿼리를 넣지 마세요.")
@@ -189,7 +191,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.reply(200, {"status": "ok"})
             if not path.startswith("/api/"):
-                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js",
+                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/chat.js": "chat.js",
                           "/users.js": "users.js", "/login.js": "login.js", "/styles.css": "styles.css",
                           "/ministry-logo.jpg": "ministry-logo.jpg"}
                 if path not in static:
@@ -296,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
             role = ROUTE_ROLES.get(path) or next((r for prefix, r in PREFIX_ROLES if path.startswith(prefix)), None)
             if path.startswith("/api/advisories/") and path.endswith("/delete"):
                 role = "admin"  # deleting an advisory removes its action history
+            if path.startswith("/api/jobs/") and path.endswith("/chat"):
+                role = "viewer"  # asking about a report changes nothing
             self.guard(role or "admin", mutation=True)
             if path.startswith("/api/users"):
                 return self.users(path, body)
@@ -355,6 +359,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/assets/delete":
                 self.audit("asset.delete", str(body.get("id", ""))[:120])
                 return self.reply(200, assets.delete(str(body.get("id", ""))))
+            if path.startswith("/api/jobs/") and path.endswith("/chat"):
+                identifier = path.split("/")[3]
+                report = self.server.manager.get(identifier)
+                self.audit("scan.chat", identifier)
+                return self.reply(200, llm.chat(load_settings(), report, body))
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 identifier = path.split("/")[3]
                 self.audit("scan.cancel", identifier)

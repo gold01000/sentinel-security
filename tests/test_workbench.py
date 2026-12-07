@@ -22,7 +22,7 @@ os.environ["SECURITY_DATA_DIR"] = str(pathlib.Path(TEST_ROOT.name) / "data")
 os.environ["SECURITY_SOURCE_ROOTS"] = TEST_ROOT.name
 
 from security_app.catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
-                                  DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, BY_ENGINE, CATALOG)
+                                  DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, WEB_AI, BY_ENGINE, CATALOG)
 from security_app import auth, llm
 from security_app.guide_prompts import profile
 from security_app.network import scoped_url, fetch
@@ -73,6 +73,22 @@ class Fixture(BaseHTTPRequestHandler):
             return self.send(200, '<html><body>연락처 page-owner@example.test 010-9876-5432</body></html>')
         if self.path == "/privacy-app.js":
             return self.send(200, 'const support = "helpdesk@example.test";')
+        if self.path == "/ai-page" or getattr(self.server, "ai_site", False):
+            if self.path == "/ai-page":
+                return self.send(200, 'const key = "sk-proj-synthetic0123456789abcdef"; chat([{role: "system", content: "x"}])')
+            if self.path == "/v1/models":
+                return self.send(200, {"data": [{"id": "open-model"}]})
+            if self.path == "/mcp":
+                return self.send(400, {"jsonrpc": "2.0", "error": {"message": "Missing session ID"}})
+            if self.path == "/sse":
+                # An MCP event stream stays open: the scan must not wait for it to end.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"event: endpoint\n\n")
+                self.wfile.flush()
+                time.sleep(3)
+                return None
         if self.path == "/pentest":
             return self.send(200, """<form method="get"><input type="password"></form>
                 <form method="post" action="https://external.invalid/submit"><input name="value"></form>
@@ -168,7 +184,7 @@ class WorkbenchTests(unittest.TestCase):
         self.fail("Job did not finish")
 
     def test_playbooks_vendored(self):
-        self.assertEqual(len(CATALOG), 20)
+        self.assertEqual(len(CATALOG), 22)
         from security_app.storage import ROOT
         self.assertTrue(all((ROOT / "playbooks" / s["id"] / "SKILL.md").is_file() for s in CATALOG))
 
@@ -180,7 +196,7 @@ class WorkbenchTests(unittest.TestCase):
         status, text = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("소스코드 점검", text)
-        self.assertIn("개인정보 노출 점검", text)
+        self.assertIn("보안권고 대응", text)
         self.assertNotIn("<script>", text)
 
     def test_local_api_guard(self):
@@ -325,6 +341,42 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(found, {MCP_AUDIT, AGENT_TOOLS})
         self.assertNotIn("synthetic-hardcoded-key", json.dumps(job))
 
+    def test_source_scan_includes_privacy_and_ai(self):
+        code, created = self.request("POST", "/api/jobs", {"kind": "source", "source_path": str(self.source),
+            "skills": [PRIVACY, MCP_AUDIT, AGENT_TOOLS]})
+        self.assertEqual(code, 201)
+        job = self.wait_job(created["id"])
+        status = {c["skill"]: c["status"] for c in job["checks"]}
+        self.assertEqual(status[PRIVACY], "completed")
+        self.assertEqual(status[MCP_AUDIT], "not_applicable")
+        self.assertEqual(job["status"], "completed")
+        self.assertIn(PRIVACY, {f["skill"] for f in job["findings"]})
+
+    def test_web_scan_includes_privacy_and_ai_exposure(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        site.ai_site = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        before, started = len(Fixture.posted), time.monotonic()
+        code, created = self.request("POST", "/api/jobs", {"kind": "web", "authorized": True,
+            "site_url": f"http://127.0.0.1:{site.server_port}/ai-page", "page_paths": ["/privacy-extra"], "skills": [PRIVACY, WEB_AI]})
+        self.assertEqual(code, 201)
+        job = self.wait_job(created["id"])
+        self.assertLess(time.monotonic() - started, 3)
+        rules = {f["rule"] for f in job["findings"] if f["skill"] == WEB_AI}
+        self.assertEqual(rules, {"ai-key-exposed", "ai-system-prompt", "ai-open-model-api", "mcp-open-endpoint"})
+        self.assertEqual({f["location"] for f in job["findings"] if f["rule"] == "mcp-open-endpoint"}, {"/mcp", "/sse"})
+        self.assertIn("/privacy-extra", {f["location"] for f in job["findings"] if f["skill"] == PRIVACY})
+        self.assertNotIn("synthetic0123456789", json.dumps(job))
+        self.assertEqual(len(Fixture.posted), before)
+
+    def test_llm_evidence_is_not_crowded_out_by_one_check(self):
+        findings = [{"skill": "a", "n": n} for n in range(100)] + [{"skill": "b", "n": 0}]
+        picked = llm.pick_findings(findings)
+        self.assertEqual(len(picked), 60)
+        self.assertEqual(picked[-1]["skill"], "b")
+
     def test_web_probes_are_read_only_and_candidates(self):
         before = len(Fixture.posted)
         code, created = self.request("POST", "/api/jobs", {"kind": "web", "site_url": self.site, "authorized": True,
@@ -415,6 +467,30 @@ class WorkbenchTests(unittest.TestCase):
         self.assertNotIn("synthetic@example.test", result["text"])
         self.assertEqual(result["profile"], "source-guide")
         self.assertIn("허가된 화이트박스 점검", payload["messages"][0]["content"])
+
+    def test_chat_about_report(self):
+        settings = {**DEFAULT_SETTINGS, "base_url": self.site, "model": "fixture-local", "llm_enabled": True}
+        report = {"status": "completed", "target": "x", "checks": [], "warnings": [], "llm": {"status": "disabled"},
+                  "findings": [{"id": "f1", "skill": PRIVACY, "title": "이메일 발견", "severity": "medium", "location": "a.txt",
+                                "evidence": "synthetic@example.test"}]}
+        ask = lambda **body: llm.chat(settings, report, {"messages": [{"role": "user", "content": "내 번호 010-1234-5678"}], **body})
+        result = ask(finding_id="f1")
+        payload = Fixture.posted[-1]
+        self.assertNotIn("tools", payload)
+        self.assertIn("이메일 발견", payload["messages"][0]["content"])
+        for raw in ("synthetic@example.test", "010-1234-5678"):
+            self.assertNotIn(raw, json.dumps(payload, ensure_ascii=False))
+            self.assertNotIn(raw, result["answer"])
+        for messages in ([], "x", [{"role": "system", "content": "x"}], [{"role": "user", "content": " "}],
+                         [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}],
+                         [{"role": "user", "content": "x" * 2001}]):
+            with self.assertRaises(ValueError):
+                ask(messages=messages)
+        with self.assertRaises(ValueError):
+            ask(finding_id="missing")
+        report["status"] = "running"
+        with self.assertRaises(ValueError):
+            ask()
 
     def test_security_guide_prompt_profiles(self):
         self.assertEqual(profile({"kind": "source"})[0], "source-guide")

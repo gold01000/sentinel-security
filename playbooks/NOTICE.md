@@ -14,7 +14,7 @@ LLM에는 선택한 스킬의 역할과 원본 절차 제목, 마스킹한 검�
 
 ## Sentinel 자체 플레이북
 
-`auditing-single-file-web-tools/SKILL.md`는 위 저장소의 원문이 아니라 Sentinel이 직접 작성한 문서입니다.
+`auditing-single-file-web-tools/SKILL.md`와 `auditing-exposed-ai-endpoints/SKILL.md`, `checking-development-security-rules/SKILL.md`는 위 저장소의 원문이 아니라 Sentinel이 직접 작성한 문서입니다.
 라이브러리 취약점 시그니처는 retire.js DB(Apache-2.0)를 사용하며 출처·커밋·해시는
 `rules/retire/SOURCE.md`에 기록했습니다.
 

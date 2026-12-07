@@ -24,9 +24,24 @@ SPECS = [
     ("auditing-single-file-web-tools", "단일 HTML·JS 도구 점검", "source", "builtin",
      "내장 라이브러리 취약 버전·숨겨진 코드·외부 통신·클라이언트 잠금·암호화 구현 검사",
      "https://github.com/RetireJS/retire.js"),
+    ("auditing-exposed-ai-endpoints", "AI·MCP 노출", "ai", "builtin", "화면에 노출된 AI 키·시스템 지시문과 인증 없는 AI·MCP 접속점 검사",
+     "https://modelcontextprotocol.io/specification"),
+    ("checking-development-security-rules", "개발 보안수칙", "policy", "builtin",
+     "출처·라이선스, 중요정보 저장, 외부 전송, 정보 수집, 시스템 설정 변경, 보안프로그램 해제 검사", "#"),
 ]
+WEB_AI, DEV_RULES = SPECS[20][0], SPECS[21][0]
+
+
+def kinds(identifier, category):
+    """Scan kinds that offer this check. Privacy and AI checks are part of the source and web scans."""
+    if identifier == WEB_AI:
+        return ["web"]
+    return {"privacy": ["source", "web", "privacy"], "ai": ["source", "ai"], "policy": ["source"]}.get(category, [category])
+
+
 # Specs with a sixth element are Sentinel-authored; the URL points at their signature data source.
 CATALOG = [{"id": s[0], "name": s[1], "category": s[2], "engine": s[3], "description": s[4],
+            "kinds": kinds(s[0], s[2]),
             "url": s[5] if len(s) > 5 else
             f"https://github.com/mukul975/Anthropic-Cybersecurity-Skills/tree/{UPSTREAM_COMMIT}/skills/{s[0]}"} for s in SPECS]
 BY_ID = {s["id"]: s for s in CATALOG}

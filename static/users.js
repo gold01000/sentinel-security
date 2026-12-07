@@ -5,7 +5,7 @@ const usersState = {users: [], roles: {}};
 const actionLabels = {
   'login.success': '로그인', 'login.failure': '로그인 실패', 'logout': '로그아웃', 'password.change': '비밀번호 변경',
   'user.create': '사용자 추가', 'user.update': '사용자 변경', 'user.delete': '사용자 삭제', 'settings.update': '설정 변경',
-  'scan.start': '점검 시작', 'scan.cancel': '점검 중지', 'upload': '소스 업로드', 'advisory.create': '권고 등록',
+  'scan.start': '점검 시작', 'scan.cancel': '점검 중지', 'scan.chat': '점검 결과 질문', 'upload': '소스 업로드', 'advisory.create': '권고 등록',
   'advisory.update': '권고 수정', 'advisory.assess': '권고 판정', 'advisory.status': '조치 상태 변경',
   'advisory.delete': '권고 삭제', 'asset.collect': '자산 수집', 'asset.add': '자산 등록', 'asset.import': '자산 가져오기',
   'asset.delete': '자산 삭제',

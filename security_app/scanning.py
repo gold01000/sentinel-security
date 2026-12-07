@@ -19,8 +19,9 @@ import time
 import urllib.parse
 
 from .catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
-                      DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, CLIENT_BUNDLE, BY_ENGINE, BY_ID)
-from . import client_bundle as bundle_audit
+                      DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, CLIENT_BUNDLE, WEB_AI, DEV_RULES,
+                      BY_ENGINE, BY_ID)
+from . import client_bundle as bundle_audit, dev_rules
 from .network import fetch, scoped_url, origin, AuthenticatedSession
 from .storage import DATA, ROOT, resolve_source
 
@@ -52,7 +53,16 @@ SECRET_PATTERNS = [
     ("Stripe 비밀키", re.compile(r"\bsk_live_[A-Za-z0-9]{20,}\b")),
     ("JWT 토큰", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
     ("개인키", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)")),
-    ("비밀정보 할당", re.compile(r"(?i)[\"']?\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|jwt[_-]?secret|database_url)\b[\"']?\s*[:=]\s*[\"']([^\"'\n]{8,})[\"']")),
+    ("비밀정보 할당", re.compile(r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|database_url)(?:[_-]?key)?[\"']?\s*[:=]\s*[\"']([^\"'\n]{8,})[\"']")),
+]
+AI_CLIENT_PATTERNS = [
+    ("ai-key-exposed", "AI 서비스 비밀키 노출 후보", "high", re.compile(r"\b(?:sk-(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{24,}|hf_[A-Za-z0-9]{30,})"),
+     "키를 즉시 폐기·교체하고, AI 호출은 서버에서만 하도록 바꾸세요."),
+    ("ai-direct-call", "브라우저에서 AI 서비스 직접 호출 후보", "medium",
+     re.compile(r"https://(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|api-inference\.huggingface\.co)"),
+     "사용자 입력이 외부 AI로 바로 전송되는지 확인하고, 인증·기록이 있는 서버를 거치게 하세요."),
+    ("ai-system-prompt", "화면 코드에 시스템 지시문 노출 후보", "low", re.compile(r"""["']?role["']?\s*:\s*["']system["']"""),
+     "지시문에 내부 정보가 있는지 확인하고 서버로 옮기세요. 지시문만으로 권한을 통제하지 마세요."),
 ]
 PII_PATTERNS = [
     ("EMAIL", "이메일", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
@@ -118,6 +128,7 @@ class Scan:
         self.job, self.options, self.settings = job, options, settings
         self.update, self.cancel = update, cancel
         self.findings, self.checks, self.warnings = [], [], []
+        self.policy = None
         self.response_cache = {}
         self.sessions, self.auth_errors = {}, {}
         self.selected = set(options["skills"])
@@ -132,7 +143,7 @@ class Scan:
 
     def publish(self, message=""):
         self.update({"findings": self.findings, "checks": self.checks, "warnings": self.warnings,
-                     "stats": self.stats, "message": message})
+                     "stats": self.stats, "message": message, "policy": self.policy})
 
     def finding(self, skill, title, severity, location, evidence="", recommendation="", rule="", line=None, confidence="candidate"):
         if len(self.findings) >= MAX_FINDINGS:
@@ -162,6 +173,8 @@ class Scan:
             raise
         except Skip as e:
             check["status"], check["message"] = "skipped", str(e)
+        except NotApplicable as e:
+            check["status"], check["message"] = "not_applicable", str(e)
         except Partial as e:
             check["status"], check["message"] = "partial", str(e)
         except Exception as e:
@@ -810,7 +823,9 @@ class Scan:
             raise Partial(note + (" 파일 수·총 용량 제한 도달." if reached else ""))
         return note
 
-    def privacy_site(self):
+    def site_texts(self):
+        """Read the base page, listed pages, their same-origin JavaScript and listed APIs (GET only)."""
+        texts = []
         parsed = urllib.parse.urlsplit(self.options["site_url"])
         base_path = parsed.path + ("?" + parsed.query if parsed.query else "")
         paths = list(dict.fromkeys([base_path, *self.options.get("page_paths", [])]))
@@ -820,7 +835,7 @@ class Scan:
             if response["status"] != 200:
                 issues.append(f"{path}: 화면 HTTP {response['status']}")
                 continue
-            self.inspect_text(response["text"], path)
+            texts.append((path, response["text"]))
             if response["truncated"]:
                 issues.append(f"{path}: 화면 응답 크기 2 MB 초과")
             links = re.findall(r"\bsrc\s*=\s*['\"]([^'\"]+\.js(?:\?[^'\"]*)?)['\"]", response["text"], re.I)
@@ -839,7 +854,7 @@ class Scan:
         for js_path, location in list(js_targets.items())[:20]:
             response = self.get(js_path, role="a" if self.has_role("a") else None)
             if response["status"] == 200:
-                self.inspect_text(response["text"], location)
+                texts.append((location, response["text"]))
                 if response["truncated"]:
                     issues.append(f"{location}: JavaScript 응답 크기 2 MB 초과")
             else:
@@ -847,17 +862,69 @@ class Scan:
         for endpoint in self.options.get("endpoints", []):
             response = self.get(endpoint, role="a" if self.has_role("a") else None)
             if response["status"] == 200:
-                self.inspect_text(response["text"], endpoint)
+                texts.append((endpoint, response["text"]))
                 if response["truncated"]:
                     issues.append(f"{endpoint}: API 응답 크기 2 MB 초과")
             else:
                 issues.append(f"{endpoint}: API HTTP {response['status']}")
         note = (f"기준·주요 화면 {len(paths)}개, 동일 출처 JavaScript {min(len(js_targets), 20)}개, "
-                f"지정 API {len(self.options.get('endpoints', []))}개 검사. 브라우저 저장소는 미검사.")
+                f"지정 API {len(self.options.get('endpoints', []))}개 검사.")
         if issues:
             shown = "; ".join(issues[:8])
             extra = f"; 그 외 {len(issues) - 8}건" if len(issues) > 8 else ""
-            raise Partial(note + " 일부 미검사 · " + shown + extra + ".")
+            issues = " 일부 미검사 · " + shown + extra + "."
+        return texts, note, issues
+
+    def privacy_site(self):
+        texts, note, issues = self.site_texts()
+        for location, text in texts:
+            self.inspect_text(text, location)
+        note += " 브라우저 저장소는 미검사."
+        if issues:
+            raise Partial(note + issues)
+        return note
+
+    def ai_site(self):
+        """Look for AI features exposed to visitors. Sends GET requests only; never calls a model or a tool."""
+        before = len(self.findings)
+        texts, note, issues = self.site_texts()
+        for location, text in texts:
+            for rule, title, level, pattern, advice in AI_CLIENT_PATTERNS:
+                match = pattern.search(text)
+                if match:
+                    self.finding(WEB_AI, title, level, location, "응답 본문에서 해당 패턴 발견 · 값은 기록하지 않음", advice, rule,
+                                 text.count("\n", 0, match.start()) + 1)
+        for path, key in (("/v1/models", "data"), ("/api/tags", "models")):
+            response = self.get(path)
+            try:
+                data = json.loads(response["text"]) if response["status"] == 200 else None
+            except json.JSONDecodeError:
+                data = None
+            items = data.get(key) if isinstance(data, dict) else None
+            if isinstance(items, list) and items and all(isinstance(x, dict) and ("id" in x or "name" in x) for x in items):
+                self.finding(WEB_AI, "인증 없이 AI 모델 목록 조회 가능", "high", path, f"익명 GET으로 모델 {len(items)}개가 조회됩니다.",
+                             "AI 서버에 인증을 적용하고 내부망이나 프록시 뒤로 옮기세요.", "ai-open-model-api")
+        for path in ("/mcp", "/sse"):
+            # An event stream never ends, so read a single byte and judge by the headers.
+            self.checkpoint()
+            self.stats["requests"] += 1
+            try:
+                response = fetch(scoped_url(self.options["site_url"], path), limit=0,
+                                 headers={"User-Agent": "LocalSecurityWorkbench/1.0", "Accept": "application/json, text/event-stream"})
+            except (ValueError, OSError):
+                issues = (issues or "") + f" {path} 접속점은 응답을 확인하지 못했습니다."
+                continue
+            content_type = next((v for k, v in response["headers"].items() if k.lower() == "content-type"), "").lower()
+            stream = response["status"] == 200 and "text/event-stream" in content_type
+            if stream or response["status"] not in (401, 403) and "json" in content_type and '"jsonrpc"' in self.get(path)["text"]:
+                self.finding(WEB_AI, "인증 없이 응답하는 MCP 접속점 후보", "high" if stream else "medium", path,
+                             f"익명 GET에 HTTP {response['status']} ({content_type.split(';')[0]})로 응답합니다.",
+                             "MCP 서버에 인증을 적용하고 허용할 도구와 접속 위치를 제한하세요.", "mcp-open-endpoint")
+        note += " AI 모델·MCP 기본 경로 4개 확인. 모델·도구 호출과 프롬프트 공격은 미검사."
+        if issues:
+            raise Partial(note + issues)
+        if len(self.findings) == before:
+            raise NotApplicable("노출된 AI 키·지시문이나 인증 없는 AI·MCP 접속점을 찾지 못했습니다. " + note)
         return note
 
     def privacy_combined(self):
@@ -1070,7 +1137,7 @@ class Scan:
                                  match.group(0), "도구 설명에서 모델 행동을 은폐·변경하는 지시를 제거하고 해시를 고정하세요.",
                                  "mcp-tool-poisoning", line)
         if not configs and not descriptions:
-            raise Skip("MCP 설정이나 도구·프롬프트 설명 코드를 찾지 못했습니다.")
+            raise NotApplicable("MCP 설정이나 도구·프롬프트 설명 코드를 찾지 못했습니다.")
         return f"MCP 설정 {configs}개와 도구 설명 코드 후보 {descriptions}개 정적 검사. 실행 중 서버 연결·rug pull 비교는 미검사."
 
     def agent_tool_security(self):
@@ -1089,7 +1156,7 @@ class Scan:
                 tool_files.append(location)
                 combined.append(text[:200000])
         if not tool_files:
-            raise Skip("에이전트 도구 등록·호출 코드를 찾지 못했습니다.")
+            raise NotApplicable("에이전트 도구 등록·호출 코드를 찾지 못했습니다.")
         corpus = "\n".join(combined)
         labels = {"allowlist": "도구 허용 목록", "schema": "도구 인자 스키마 검증", "approval": "고위험 도구 사용자 승인", "audit": "도구 호출 감사 로그"}
         for key, pattern in controls.items():
@@ -1133,8 +1200,15 @@ class Scan:
 
     def client_bundle(self):
         limits = []
-        emit = lambda **f: self.finding(CLIENT_BUNDLE, f["title"], f["severity"], f["location"], f["evidence"],
-                                        f["recommendation"], f["rule"], f["line"])
+        approved = dev_rules.parse_hosts(self.settings.get("approved_hosts"))
+
+        def emit(**f):
+            if f["rule"] in ("egress-call", "external-url", "external-resource"):
+                host = re.search(r"//([A-Za-z0-9.-]+)", f["evidence"])
+                if host and any(host[1].lower() == a or host[1].lower().endswith("." + a) for a in approved):
+                    return
+            self.finding(CLIENT_BUNDLE, f["title"], f["severity"], f["location"], f["evidence"],
+                         f["recommendation"], f["rule"], f["line"])
         stats = bundle_audit.audit(self.bundle_files(limits), emit, self.checkpoint)
         if not stats["files"] and not limits:
             raise Skip("HTML·JavaScript 파일(.html·.htm·.js·.mjs)을 찾지 못했습니다.")
@@ -1147,6 +1221,23 @@ class Scan:
         problems = limits + stats["limits"]
         if problems:
             raise Partial(note + " / " + " / ".join(problems[:10]))
+        return note
+
+    def development_rules(self):
+        source = resolve_source(self.options["source_path"])
+        # Gitleaks and the privacy check run first; do not list the same line twice.
+        known = {(f["location"], f["line"]) for f in self.findings if 2 in dev_rules.items_of(f)}
+
+        def emit(item, rule, title, level, location, line, evidence, advice):
+            if item != 2 or (location, line) not in known:
+                self.finding(DEV_RULES, title, level, location, evidence, advice, f"r{item}-{rule}", line)
+
+        approved = dev_rules.parse_hosts(self.settings.get("approved_hosts"))
+        files, limits = dev_rules.audit(source, emit, approved, SECRET_PATTERNS[-1][1], self.checkpoint)
+        note = (f"파일 {files}개를 6개 항목으로 검사 · 승인된 외부 서버 {len(approved)}개 적용. "
+                "Python 등 npm 이외 패키지의 라이선스와 난독화 코드는 미검사이며, 업무 목적에 맞는지는 담당자가 확인해야 합니다.")
+        if limits:
+            raise Partial(note + " 일부 미검사 · " + "; ".join(limits[:8]))
         return note
 
     def triage(self):
@@ -1165,12 +1256,14 @@ class Scan:
             for engine, func in [("semgrep", self.semgrep), ("gitleaks", self.gitleaks), ("trivy", self.trivy)]:
                 self.stage(BY_ENGINE[engine], func)
             for skill, func in [(DEPENDENCY_CONFUSION, self.dependency_confusion), (TYPOSQUAT, self.typosquatting),
-                                (MALICIOUS_NPM, self.malicious_npm), (CLIENT_BUNDLE, self.client_bundle)]:
+                                (MALICIOUS_NPM, self.malicious_npm), (CLIENT_BUNDLE, self.client_bundle),
+                                (MCP_AUDIT, self.mcp_audit), (AGENT_TOOLS, self.agent_tool_security),
+                                (PRIVACY, self.privacy_files), (DEV_RULES, self.development_rules)]:
                 self.stage(skill, func)
         elif kind == "web":
             for skill, func in [(BY_ENGINE["zap"], self.zap), (AUTH, self.auth), (BOLA, self.bola), (BOPLA, self.bopla),
                                 (BFLA, self.bfla), (HEADERS, self.headers), (CORS, self.cors), (PENTEST, self.pentest_overview),
-                                (API_TOP10, self.api_top10)]:
+                                (API_TOP10, self.api_top10), (WEB_AI, self.ai_site), (PRIVACY, self.privacy_site)]:
                 self.stage(skill, func)
         elif kind == "privacy":
             target = self.options["privacy_target"]
@@ -1183,11 +1276,17 @@ class Scan:
             self.stage(MCP_AUDIT, self.mcp_audit)
             self.stage(AGENT_TOOLS, self.agent_tool_security)
         self.stage(TRIAGE, self.triage)
+        if DEV_RULES in self.selected:
+            self.policy = dev_rules.summarize(self.findings, self.checks)
         self.publish()
 
 
 class Skip(Exception):
     pass
+
+
+class NotApplicable(Exception):
+    """The check ran but the target has nothing of this kind."""
 
 
 class Partial(Exception):

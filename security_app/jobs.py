@@ -26,7 +26,7 @@ def clean_options(body, settings):
     privacy_target = body.get("privacy_target", "source")
     if privacy_target not in ("source", "site", "both"):
         raise ValueError("개인정보 점검 대상이 올바르지 않습니다.")
-    allowed = {s["id"] for s in CATALOG if s["category"] == kind}
+    allowed = {s["id"] for s in CATALOG if kind in s["kinds"]}
     if kind == "privacy" and privacy_target in ("site", "both"):
         allowed |= {BOLA, BOPLA}
     requested = body.get("skills", sorted(allowed))
@@ -174,7 +174,7 @@ class Manager:
                     raise
                 except Exception as e:
                     self.update(identifier, {"llm": {"status": "failed", "text": redact_tree(str(e), scan.secrets)[:500]}})
-            incomplete = any(c["status"] != "completed" for c in scan.checks) or scan.stats["findings_limited"]
+            incomplete = any(c["status"] not in ("completed", "not_applicable") for c in scan.checks) or scan.stats["findings_limited"]
             self.update(identifier, {"status": "partial" if incomplete else "completed", "finished_at": now(),
                                      "message": "점검 완료 · 미검사·실패 항목을 확인하세요." if incomplete else "설정된 범위의 점검을 완료했습니다."})
         except Cancelled:
