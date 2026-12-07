@@ -37,9 +37,12 @@ function renderAdvList() {
 function renderAssets() {
   const data = adv.assets || {assets: []};
   const list = data.assets || [];
-  const auto = list.filter((a) => a.source !== 'manual').length;
-  $('asset-summary').textContent = `자동 수집 ${auto}개 · 수동 등록 ${list.length - auto}개` + (data.collected_at ? ` · 마지막 수집 ${new Date(data.collected_at).toLocaleString('ko-KR')}` : ' · 아직 수집하지 않음');
+  const auto = list.filter((a) => a.source === 'local' || a.source === 'docker').length;
+  const imported = list.filter((a) => a.source === 'import').length;
+  $('asset-summary').textContent = `이 서버 ${auto}개 · 가져온 서버 ${(data.imports || []).length}대 ${imported}개 · 수동 등록 ${list.length - auto - imported}개` + (data.collected_at ? ` · 마지막 수집 ${new Date(data.collected_at).toLocaleString('ko-KR')}` : ' · 아직 수집하지 않음');
   $('asset-notes').innerHTML = (data.collect_notes || []).map((n) => `<p>${escapeHTML(n)}</p>`).join('');
+  $('asset-imports').innerHTML = (data.imports || []).length ? '<h3 class="adv-imports-title">가져온 서버</h3>' + data.imports.map((x) =>
+    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && x.manager + ' 패키지 ' + x.packages + '개', '대상 제품 ' + x.matched + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small></div><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div>`).join('') : '';
   $('asset-table').innerHTML = list.length ? `<table class="result-table adv-table adv-assets"><thead><tr><th>제품 · 위치</th><th>버전</th><th></th></tr></thead><tbody>` + list.map((a) =>
     `<tr><td class="adv-wrap"><strong>${escapeHTML(adv.products[a.key] || a.key)}</strong>${a.name && a.name !== (adv.products[a.key] || a.key) ? ` · ${escapeHTML(a.name)}` : ''}<small>${escapeHTML(a.location)}</small></td><td class="adv-wrap">${escapeHTML(a.version)}${a.distro ? '<small>배포판 패키지</small>' : ''}</td><td>${a.source === 'manual' ? `<button class="icon-button adv-x" data-min-role="operator" data-asset-delete="${escapeHTML(a.id)}" aria-label="자산 삭제" title="삭제">×</button>` : ''}</td></tr>`).join('') + '</tbody></table>' : '<p class="folder-empty">자산이 없습니다. 수집하거나 직접 등록하세요.</p>';
 }
@@ -116,6 +119,20 @@ async function advRun(fn) {
   try { await fn(); } catch (e) { toast(e.message, true); } finally { adv.busy = false; }
 }
 
+function copyText(el) {
+  // navigator.clipboard needs HTTPS or localhost; Sentinel is often opened over plain HTTP on the LAN.
+  const done = () => toast('명령을 복사했습니다.');
+  const fallback = () => {
+    const range = document.createRange(); range.selectNodeContents(el);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    if (ok) done(); else toast('명령을 선택했습니다. Ctrl+C로 복사하세요.');
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(el.textContent).then(done, fallback);
+  else fallback();
+}
+
 async function uploadAdvisory(file) {
   if (file.size > 20 * 1024 * 1024) return toast('권고문 파일은 최대 20 MB입니다.', true);
   $('adv-upload-status').textContent = `${file.name} 분석 중…`;
@@ -140,11 +157,30 @@ document.addEventListener('DOMContentLoaded', () => {
     adv.assets = await api('/api/assets', {assets: [{name: $('asset-name').value, key: $('asset-key').value, version: $('asset-version').value, location: $('asset-location').value, distro: $('asset-distro').checked}]});
     ['asset-name', 'asset-version', 'asset-location'].forEach((id) => { $(id).value = ''; }); renderAssets(); toast('자산을 등록했습니다.');
   }));
+  $('inv-file').addEventListener('change', (e) => advRun(async () => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    if (f.size > 8 * 1024 * 1024) return toast('패키지 목록 파일은 최대 8 MB입니다.', true);
+    $('inv-status').textContent = `${f.name} 읽는 중…`;
+    try {
+      adv.assets = await api('/api/assets/inventory', {name: f.name, host: $('inv-host').value.trim(), text: await f.text()});
+      const last = (adv.assets.imports || []).reduce((a, b) => (!a || b.imported_at > a.imported_at ? b : a), null);
+      $('inv-status').textContent = last ? `${last.host}: 패키지 ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '') : '';
+      $('inv-host').value = ''; renderAssets(); toast('패키지 목록을 가져왔습니다. 권고문에서 [등록 자산으로만 판정]을 누르세요.');
+    } catch (err) { $('inv-status').textContent = 'TXT, 최대 8 MB'; throw err; }
+  }));
   $('asset-import').addEventListener('click', () => advRun(async () => { adv.assets = await api('/api/assets/import', {csv: $('asset-csv').value}); $('asset-csv').value = ''; renderAssets(); toast('CSV 자산을 가져왔습니다.'); }));
   view.addEventListener('click', (e) => {
     const t = e.target;
     const item = t.closest('[data-adv-id]');
     if (item) return advRun(() => selectAdvisory(item.dataset.advId));
+    const copy = t.closest('[data-copy]');
+    if (copy) { copyText($(copy.dataset.copy)); return; }
+    const imp = t.closest('[data-import-delete]');
+    if (imp) return advRun(async () => {
+      if (imp.dataset.confirm !== '1') { imp.dataset.confirm = '1'; imp.textContent = '삭제?'; return; }
+      adv.assets = await api('/api/assets/inventory/delete', {host: imp.dataset.importDelete}); renderAssets(); toast('가져온 서버 자산을 삭제했습니다.');
+    });
     const del = t.closest('[data-asset-delete]');
     if (del) return advRun(async () => { adv.assets = await api('/api/assets/delete', {id: del.dataset.assetDelete}); renderAssets(); });
     if (!adv.current) return;

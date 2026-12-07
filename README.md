@@ -239,7 +239,8 @@ KISA·NCSC 등에서 받은 보안권고문을 등록하면 영향 제품·버�
    한 칸의 복수 패치 버전)를 경고합니다. **사람이 원문과 대조해 확인 완료를 저장해야 판정할 수 있습니다.**
 3. **자산**: [이 서버·Docker 수집]은 고정된 조회 명령만 셸 없이 실행합니다
    (`dpkg-query`/`rpm`, `uname -r`, `git --version`, `docker ps`, `docker inspect`의 이미지 환경변수·라벨).
-   다른 서버·네트워크 장비는 직접 등록하거나 CSV(이름, 제품, 버전, 위치[, 배포판])로 가져옵니다.
+   다른 서버는 그 서버에서 만든 **패키지 목록 파일**을 올립니다(아래). 네트워크 장비는 직접 등록하거나
+   CSV(이름, 제품, 버전, 위치[, 배포판])로 가져옵니다.
 4. **판정**: 해당 / 패치됨 / 해당 없음 / 확인 필요. 권고문 표에 모순이 있는 행, 목록에 없는 계열,
    복수 패치 버전, 배포판 패키지(Ubuntu·RHEL 등은 버전 번호를 올리지 않고 보안 수정을 역포팅할 수 있음)는
    자동으로 "해당"이라 단정하지 않고 확인 필요로 분류합니다.
@@ -247,9 +248,30 @@ KISA·NCSC 등에서 받은 보안권고문을 등록하면 영향 제품·버�
    **Sentinel은 명령을 실행하지 않습니다.** 조치 상태(조치 중·완료·예외)와 메모를 기록하고,
    다시 판정했을 때 패치가 확인되면 "재판정으로 확인"으로 자동 표시합니다. 이행 현황은 CSV로 내려받습니다.
 
+### 다른 서버의 패키지 목록 가져오기
+
+Sentinel은 다른 서버에 접속하지 않습니다. 점검할 서버에서 아래 명령으로 목록 파일을 만들어
+**자산 → 다른 서버 패키지 목록 가져오기**에서 올린 뒤 권고문에서 [등록 자산으로만 판정]을 누릅니다.
+명령은 패키지 목록만 읽으며 관리자 권한이 필요 없습니다.
+
+```bash
+# Ubuntu·Debian
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: dpkg"; dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n'; } > packages-$(hostname).txt
+# RHEL·Rocky·CentOS·Amazon Linux
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: rpm"; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tii\n'; } > packages-$(hostname).txt
+```
+
+- `dpkg -l`, `rpm -qa` 기본 출력도 읽습니다(이 경우 커널은 판정하지 않음). 최대 8 MB, 서버 500대.
+- dpkg 상태가 `ii`인 패키지만 설치된 것으로 봅니다(`rc` 등 제거된 패키지 제외).
+- Sentinel이 아는 제품의 패키지만 자산이 됩니다. OpenSSL은 `openssl` 외에 `libssl3`·`libssl3t64`·`openssl-libs`도 인식합니다.
+- 서버 이름은 입력값, 없으면 파일의 `# host:` 값을 씁니다. 같은 이름으로 다시 올리면 그 서버 목록을 교체하며
+  자산 ID가 유지되어 조치 상태가 이어집니다. [이 서버·Docker 수집]은 가져온 서버를 건드리지 않습니다.
+- 조치 계획에는 서버 이름을 붙이고 RHEL 계열이면 `dnf`와 Red Hat CVE 페이지를 안내합니다.
+- 목록은 만든 시점 기준입니다. 업데이트 후에는 목록을 다시 받아 올리세요.
+
 영향 버전 표기: `19.2.0 이상, 19.2.8 미만`, `16.16 미만`(16 계열), `9.18`(9.18 계열), `9.16 이하`(9.16 계열과 그 이전).
 권고문·자산은 `.security-data/advisories/`, `.security-data/assets.json`에 저장됩니다.
-현재 미지원: 스캔 이미지 PDF(OCR), LLM 보조 추출, 배포판 보안 DB 연동, 원격 서버(SSH) 수집.
+현재 미지원: 스캔 이미지 PDF(OCR), LLM 보조 추출, 배포판 보안 DB 연동, 원격 서버(SSH) 자동 수집.
 
 ## 단일 HTML·JS 도구 점검
 

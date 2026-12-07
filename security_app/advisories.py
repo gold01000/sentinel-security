@@ -538,20 +538,29 @@ def action_plan(res, asset, advisory):
                    f"컨테이너를 새 이미지로 다시 생성: {container}"),
                   "이미지 태그가 특정 이전 버전으로 고정되어 있으면 compose 파일의 태그를 패치 버전으로 바꾸세요.",
                   "교체 후 Sentinel에서 [다시 판정]으로 버전을 재확인"]
-    elif asset.get("source") == "local" and asset.get("distro"):
+    elif asset.get("source") in ("local", "import") and asset.get("distro"):
         pkg = detail.get("package", "")
-        steps += ["배포판 보안 공지에서 이 CVE의 수정 패키지 버전 확인: " +
-                  " · ".join(f"https://ubuntu.com/security/{c} / https://security-tracker.debian.org/tracker/{c}" for c in cves)]
+        rpm = detail.get("manager") == "rpm"
+        where = f"[{detail['host']}] " if asset.get("source") == "import" and detail.get("host") else ""
+        links = (" · ".join(f"https://access.redhat.com/security/cve/{c}" for c in cves) if rpm else
+                 " · ".join(f"https://ubuntu.com/security/{c} / https://security-tracker.debian.org/tracker/{c}" for c in cves))
+        steps += ["배포판 보안 공지에서 이 CVE의 수정 패키지 버전 확인: " + links]
         if res["product"] == "linux-kernel":
-            steps += ["커널 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade 'linux-image-*' 'linux-modules-*'",
-                      "재부팅 일정 수립 후 sudo reboot (재부팅 전에는 이전 커널이 계속 사용됩니다)",
-                      "재부팅 후 uname -r로 커널 버전 확인"]
+            steps += [where + ("커널 업데이트: sudo dnf update kernel" if rpm else
+                               "커널 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade 'linux-image-*' 'linux-modules-*'"),
+                      where + "재부팅 일정 수립 후 sudo reboot (재부팅 전에는 이전 커널이 계속 사용됩니다)",
+                      where + "재부팅 후 uname -r로 커널 버전 확인"]
         elif pkg:
-            steps += [f"패키지 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade {pkg}",
-                      f"설치 버전 확인: dpkg-query -W {pkg}"]
-        steps.append("업데이트 후 Sentinel에서 [다시 판정]")
+            steps += [where + (f"패키지 업데이트: sudo dnf update {pkg}" if rpm else
+                               f"패키지 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade {pkg}"),
+                      where + (f"설치 버전 확인: rpm -q {pkg}" if rpm else f"설치 버전 확인: dpkg-query -W {pkg}")]
+        steps.append("업데이트 후 패키지 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]" if where else
+                     "업데이트 후 Sentinel에서 [다시 판정]")
     elif asset.get("source") == "local":
         steps += [f"공식 배포처에서 {target} 이상 설치", "설치 후 Sentinel에서 [다시 판정]"]
+    elif asset.get("source") == "import":
+        steps += [f"[{detail.get('host', '')}] {target} 이상으로 업데이트",
+                  "업데이트 후 패키지 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]"]
     else:
         steps += [f"공급사 보안 업데이트 적용: {target} 이상",
                   "업데이트 전 설정 백업과 점검 시간(서비스 중단) 확보",

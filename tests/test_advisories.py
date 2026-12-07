@@ -310,5 +310,88 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(names["개발 GitLab"], "gitlab")
 
 
+DPKG_LIST = """# host: web01
+# kernel: 5.15.0-126-generic
+# os: Ubuntu 22.04.5 LTS
+# manager: dpkg
+adduser\t3.118ubuntu5\tii 
+libssl3:amd64\t3.0.2-0ubuntu1.18\tii 
+openssl\t3.0.2-0ubuntu1.18\tii 
+nginx\t1.18.0-6ubuntu14.5\trc 
+git\t1:2.34.1-1ubuntu1.11\tii 
+"""
+DPKG_L = """Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
+||/ Name           Version            Architecture Description
++++-==============-==================-============-=================================
+ii  openssl        3.5.4-1            amd64        Secure Sockets Layer toolkit
+rc  nginx-core     1.22.1-9           amd64        nginx web/proxy server
+"""
+RPM_QA = """openssl-libs-3.5.1-3.el9.x86_64
+openssl-3.5.1-3.el9.x86_64
+httpd-2.4.62-1.el9.x86_64
+bash-5.1.8-9.el9.x86_64
+"""
+
+
+class InventoryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        prepare()
+
+    def test_parse_formats(self):
+        info = assets.parse_inventory(DPKG_LIST)
+        self.assertEqual((info["host"], info["kernel"], info["manager"]), ("web01", "5.15.0-126-generic", "dpkg"))
+        self.assertIn(("libssl3", "3.0.2-0ubuntu1.18", ""), info["packages"])
+        self.assertEqual(info["not_installed"], 1)  # nginx "rc" = removed, config files only
+        info = assets.parse_inventory(DPKG_L)
+        self.assertEqual(info["packages"], [("openssl", "3.5.4-1", "dpkg")])
+        info = assets.parse_inventory(RPM_QA)
+        self.assertIn(("openssl-libs", "3.5.1-3.el9", "rpm"), info["packages"])
+        self.assertEqual(info["manager"], "rpm")
+
+    def test_import_replace_and_delete(self):
+        data = assets.import_inventory(DPKG_LIST, "", "packages-web01.txt")
+        mine = [a for a in data["assets"] if (a.get("detail") or {}).get("host") == "web01"]
+        self.assertEqual({a["key"] for a in mine}, {"openssl", "git", "linux-kernel"})
+        self.assertTrue(all(a["distro"] and a["source"] == "import" for a in mine))
+        self.assertFalse(any(a["key"] == "nginx" for a in mine))
+        ids = {a["id"] for a in mine}
+        summary = next(x for x in data["imports"] if x["host"] == "web01")
+        self.assertEqual((summary["packages"], summary["matched"]), (4, 3))
+        # Upload again: replaced, not duplicated, and ids are stable for action statuses.
+        data = assets.import_inventory(DPKG_LIST.replace("1.18", "1.19"), "web01")
+        mine = [a for a in data["assets"] if (a.get("detail") or {}).get("host") == "web01"]
+        self.assertEqual({a["id"] for a in mine}, ids)
+        self.assertEqual(next(a for a in mine if a["key"] == "openssl")["version"], "3.0.2-0ubuntu1.19")
+        self.assertEqual(sum(1 for x in data["imports"] if x["host"] == "web01"), 1)
+        data = assets.delete_import("web01")
+        self.assertFalse(any((a.get("detail") or {}).get("host") == "web01" for a in data["assets"]))
+        with self.assertRaises(ValueError):
+            assets.delete_import("web01")
+
+    def test_import_validation(self):
+        with self.assertRaises(ValueError):
+            assets.import_inventory("openssl\t3.0.2\n", "")  # no host
+        with self.assertRaises(ValueError):
+            assets.import_inventory("hello world\n", "x")  # nothing recognised
+        with self.assertRaises(ValueError):
+            assets.import_inventory(DPKG_LIST, "bad\x01host")
+
+    def test_imported_rpm_server_is_assessed(self):
+        assets.import_inventory(RPM_QA, "db01")
+        r = adv.parse_advisory(OPENSSL, "openssl.pdf")
+        results = [x for x in adv.assess(r, assets.load()["assets"]) if x["location"].startswith("db01")]
+        self.assertEqual(len(results), 1)  # openssl and openssl-libs share a version
+        res = results[0]
+        self.assertEqual(res["status"], "review")  # 3.5.1 is in range, but RHEL may have backported the fix
+        self.assertIn("backport", res["reason"])
+        self.assertTrue(any("access.redhat.com" in s for s in res["plan"]))
+        self.assertTrue(any(s.startswith("[db01]") and "dnf update" in s for s in res["plan"]))
+        assets.collect()  # local collection must keep imported servers
+        self.assertTrue(any(a["location"].startswith("db01") for a in assets.load()["assets"]))
+        assets.delete_import("db01")
+
+
 if __name__ == "__main__":
     unittest.main()

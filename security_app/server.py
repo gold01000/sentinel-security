@@ -25,6 +25,7 @@ SESSION_COOKIE = "sentinel_session"
 ROUTE_ROLES = {"/api/settings": "admin", "/api/models": "admin", "/api/discovery": "operator", "/api/uploads": "operator",
                "/api/jobs": "operator", "/api/advisories": "operator", "/api/assets/collect": "operator",
                "/api/assets": "operator", "/api/assets/import": "operator", "/api/assets/delete": "operator",
+               "/api/assets/inventory": "operator", "/api/assets/inventory/delete": "operator",
                "/api/users": "admin", "/api/users/update": "admin", "/api/users/delete": "admin"}
 PREFIX_ROLES = [("/api/advisories/", "operator"), ("/api/jobs/", "operator")]
 
@@ -356,6 +357,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/assets/import":
                 self.audit("asset.import")
                 return self.reply(201, assets.import_csv(body.get("csv")))
+            if path == "/api/assets/inventory":
+                host = str(body.get("host", ""))[:80]
+                data = assets.import_inventory(body.get("text"), host, str(body.get("name", "")))
+                latest = max(data.get("imports") or [{}], key=lambda x: x.get("imported_at", ""))
+                self.audit("asset.inventory", str(latest.get("host", host))[:80],
+                           str(body.get("name", ""))[:120])
+                return self.reply(201, data)
+            if path == "/api/assets/inventory/delete":
+                self.audit("asset.inventory.delete", str(body.get("host", ""))[:80])
+                return self.reply(200, assets.delete_import(str(body.get("host", ""))))
             if path == "/api/assets/delete":
                 self.audit("asset.delete", str(body.get("id", ""))[:120])
                 return self.reply(200, assets.delete(str(body.get("id", ""))))

@@ -97,6 +97,16 @@
                 <div class="settings-body">
                   <p id="asset-summary" class="field-hint">자산을 불러오는 중…</p><div id="asset-notes" class="adv-notes"></div>
                   <div id="asset-table" class="result-table-wrap"></div>
+                  <div id="asset-imports" class="adv-imports"></div>
+                  <details class="api-details" data-min-role="operator"><summary>다른 서버 패키지 목록 가져오기 <span>dpkg·rpm 출력 파일</span></summary><div class="details-body">
+                    <p class="field-hint">점검할 서버에서 아래 명령을 실행해 만든 파일을 올리면, 그 서버에 설치된 패키지로 판정합니다. 명령은 패키지 목록만 읽으며 관리자 권한이 필요 없습니다. Sentinel이 해당 서버에 접속하지는 않습니다.</p>
+                    <label>Ubuntu·Debian</label><pre class="adv-cmd"><code id="inv-cmd-deb">{ echo &quot;# host: $(hostname)&quot;; echo &quot;# kernel: $(uname -r)&quot;; echo &quot;# os: $(. /etc/os-release; echo &quot;$PRETTY_NAME&quot;)&quot;; echo &quot;# manager: dpkg&quot;; dpkg-query -W -f=&#x27;${Package}\t${Version}\t${db:Status-Abbrev}\n&#x27;; } &gt; packages-$(hostname).txt</code></pre><button class="text-button" data-copy="inv-cmd-deb">명령 복사</button>
+                    <label>RHEL·Rocky·CentOS·Amazon Linux</label><pre class="adv-cmd"><code id="inv-cmd-rpm">{ echo &quot;# host: $(hostname)&quot;; echo &quot;# kernel: $(uname -r)&quot;; echo &quot;# os: $(. /etc/os-release; echo &quot;$PRETTY_NAME&quot;)&quot;; echo &quot;# manager: rpm&quot;; rpm -qa --qf &#x27;%{NAME}\t%{VERSION}-%{RELEASE}\tii\n&#x27;; } &gt; packages-$(hostname).txt</code></pre><button class="text-button" data-copy="inv-cmd-rpm">명령 복사</button>
+                    <p class="field-hint">dpkg -l, rpm -qa 기본 출력도 읽을 수 있습니다. 이 경우 커널 버전은 판정되지 않습니다.</p>
+                    <label for="inv-host">서버 이름 <small>비우면 파일의 '# host:' 값을 사용합니다. 같은 이름으로 다시 올리면 바뀐 목록으로 교체합니다.</small></label><input id="inv-host" placeholder="예: 대외 웹서버 web01">
+                    <label for="inv-file" class="button secondary">패키지 목록 파일 선택</label><input id="inv-file" type="file" accept=".txt,.log,.lst,.csv,text/plain" hidden>
+                    <p id="inv-status" class="field-hint">TXT, 최대 8 MB</p>
+                  </div></details>
                   <details class="api-details" data-min-role="operator"><summary>자산 직접 등록 <span>다른 서버·네트워크 장비</span></summary><div class="details-body">
                     <div class="two-columns"><div><label for="asset-key">제품</label><select id="asset-key"></select></div><div><label for="asset-version">버전</label><input id="asset-version" placeholder="예: 9.20.4.10"></div></div>
                     <div class="two-columns"><div><label for="asset-name">이름</label><input id="asset-name" placeholder="예: 본부 방화벽"></div><div><label for="asset-location">위치</label><input id="asset-location" placeholder="예: 전산실 10.0.0.1"></div></div>

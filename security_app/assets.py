@@ -1,7 +1,8 @@
 """Asset inventory for advisory matching.
 
-Local collection runs a fixed allow-list of read-only commands without a shell. Manual assets
-(other servers, network devices) are registered by the user or imported from CSV.
+Local collection runs a fixed allow-list of read-only commands without a shell. Other servers are
+covered by uploading their package list (dpkg-query, dpkg -l or rpm -qa output); network devices
+are registered by the user or imported from CSV.
 """
 import csv
 import datetime
@@ -18,15 +19,18 @@ from .storage import DATA, LOCK, atomic_json
 ASSETS_FILE = DATA / "assets.json"
 TIMEOUT = 15
 MAX_MANUAL = 2000
+MAX_INVENTORY_BYTES = 8 * 1024 * 1024
+MAX_HOSTS = 500
+# libssl carries the vulnerable code; the openssl CLI package may be absent on servers.
 DPKG_PACKAGES = [
-    (r"git", "git"), (r"openssl", "openssl"), (r"openssh-server", "openssh"), (r"nginx(?:-core)?", "nginx"),
+    (r"git", "git"), (r"openssl", "openssl"), (r"libssl\d+(?:\.\d+)?(?:t64)?", "openssl"), (r"openssh-server", "openssh"), (r"nginx(?:-core)?", "nginx"),
     (r"apache2", "apache-httpd"), (r"php\d+\.\d+-(?:cli|fpm|common)", "php"), (r"postgresql-\d+", "postgresql"),
     (r"mysql-server-core-[\d.]+|mysql-server", "mysql"), (r"mariadb-server(?:-core)?", "mariadb"),
     (r"redis-server", "redis"), (r"docker-ce|docker\.io", "docker"), (r"nodejs", "nodejs"),
     (r"python3\.\d+", "python"), (r"tomcat\d+", "tomcat"), (r"sudo", "sudo"), (r"jenkins", "jenkins"),
 ]
 RPM_PACKAGES = [
-    (r"git(?:-core)?", "git"), (r"openssl", "openssl"), (r"openssh-server", "openssh"), (r"nginx", "nginx"),
+    (r"git(?:-core)?", "git"), (r"openssl", "openssl"), (r"openssl-libs", "openssl"), (r"openssh-server", "openssh"), (r"nginx", "nginx"),
     (r"httpd", "apache-httpd"), (r"php(?:-cli|-fpm)?", "php"), (r"postgresql\d*-server", "postgresql"),
     (r"mysql-server|mysql-community-server", "mysql"), (r"mariadb-server", "mariadb"), (r"redis", "redis"),
     (r"docker-ce", "docker"), (r"nodejs", "nodejs"), (r"python3", "python"), (r"tomcat", "tomcat"), (r"sudo", "sudo"),
@@ -164,10 +168,10 @@ def collect():
     collect_docker(found, notes)
     with LOCK:
         data = load()
-        manual = [a for a in data["assets"] if a.get("source") == "manual"]
+        kept = [a for a in data["assets"] if a.get("source") in ("manual", "import")]
         for i, a in enumerate(found):
             a["id"] = "auto-" + re.sub(r"[^\w.-]", "_", f"{a['source']}-{a['key']}-{a['location']}")[:120] + f"-{i}"
-        data.update(assets=found + manual, collected_at=now(), collect_notes=notes)
+        data.update(assets=found + kept, collected_at=now(), collect_notes=notes)
         save(data)
     return data
 
@@ -222,6 +226,137 @@ def import_csv(text):
         items.append({"name": row[0], "key": key, "version": row[2], "location": row[3] if len(row) > 3 else "",
                       "distro": len(row) > 4 and row[4].strip().lower() in ("1", "true", "yes", "y", "예", "배포판")})
     return add_manual(items)
+
+
+# ---------------------------------------------------------------- package lists from other servers
+
+ARCH_RE = r"(?:x86_64|noarch|i[3-6]86|aarch64|ppc64le|s390x|armv7hl|src)"
+RPM_QA_RE = re.compile(rf"^([\w.+-]+?)-([^-\s]+)-([^-\s]+)\.{ARCH_RE}$")
+DPKG_L_RE = re.compile(r"^([a-zA-Z]{2,3})\s+(\S+)\s+(\S+)\s+\S+(?:\s|$)")
+HEADER_RE = re.compile(r"^#\s*(host|hostname|kernel|os|manager)\s*[:=]\s*(.*?)\s*$", re.I)
+
+
+def parse_inventory(text):
+    """Parse a package list from another server.
+
+    Accepted lines, mixed freely: ``dpkg-query -W`` (``name<TAB>version[<TAB>status]``), ``dpkg -l``
+    table rows, ``rpm -qa`` (``name-version-release.arch``) and ``rpm -qa --qf`` tab output.
+    Optional ``# host:``, ``# kernel:``, ``# os:`` and ``# manager:`` comment lines add context.
+    Returns a dict with header values, ``packages`` [(name, version, manager)] and counts.
+    """
+    info = {"host": "", "kernel": "", "os": "", "manager": "", "packages": [], "ignored": 0, "not_installed": 0}
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        m = HEADER_RE.match(line)
+        if m:
+            field = "host" if m.group(1).lower() == "hostname" else m.group(1).lower()
+            info[field] = m.group(2)[:200]
+            continue
+        if line.startswith(("#", "Desired=", "|", "+++", "||/")):
+            continue
+        if "\t" in line:
+            parts = [x.strip() for x in line.split("\t")]
+            name, version = parts[0].split(":")[0], parts[1] if len(parts) > 1 else ""
+            status = parts[2] if len(parts) > 2 else "ii"
+            if not name or not version:
+                info["ignored"] += 1
+                continue
+            if not status.startswith("ii"):
+                info["not_installed"] += 1
+                continue
+            manager = "rpm" if re.search(r"\.(?:el|fc|amzn|module\+el)\d|\.sles", version) else ""
+            info["packages"].append((name, version, manager))
+            continue
+        m = DPKG_L_RE.match(line)
+        if m and m.group(1).islower() and re.match(r"\d", m.group(3)):
+            if m.group(1) != "ii":
+                info["not_installed"] += 1
+                continue
+            info["packages"].append((m.group(2).split(":")[0], m.group(3), "dpkg"))
+            continue
+        m = RPM_QA_RE.match(line)
+        if m and re.match(r"\d", m.group(2)):
+            info["packages"].append((m.group(1), f"{m.group(2)}-{m.group(3)}", "rpm"))
+            continue
+        info["ignored"] += 1
+    if not info["manager"]:
+        found = {mgr for _, _, mgr in info["packages"] if mgr}
+        info["manager"] = found.pop() if len(found) == 1 else ""
+    return info
+
+
+def clean_host(value):
+    host = re.sub(r"\s+", " ", str(value or "")).strip()[:80]
+    if any(ord(ch) < 32 for ch in host):
+        raise ValueError("서버 이름에 제어 문자는 사용할 수 없습니다.")
+    return host
+
+
+def import_inventory(text, host="", file_name=""):
+    """Replace the imported assets of one server with those found in its package list."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("패키지 목록 파일 내용이 없습니다.")
+    if len(text.encode("utf-8", errors="replace")) > MAX_INVENTORY_BYTES:
+        raise ValueError(f"패키지 목록은 최대 {MAX_INVENTORY_BYTES // 1024 // 1024} MB입니다.")
+    info = parse_inventory(text)
+    host = clean_host(host) or clean_host(info["host"])
+    if not host:
+        raise ValueError("서버 이름을 입력하세요. 파일에 '# host:' 줄이 있으면 자동으로 사용합니다.")
+    if not info["packages"] and not info["kernel"]:
+        raise ValueError("패키지 목록 형식을 인식하지 못했습니다. dpkg-query·dpkg -l·rpm -qa 출력인지 확인하세요.")
+    manager = info["manager"].lower() if info["manager"].lower() in ("dpkg", "rpm") else ""
+    rules = {"dpkg": DPKG_PACKAGES, "rpm": RPM_PACKAGES}.get(manager, DPKG_PACKAGES + RPM_PACKAGES)
+    stamp = now()
+    found, seen = [], set()
+    for pkg, version, line_manager in info["packages"]:
+        for pattern, key in rules:
+            if re.fullmatch(pattern, pkg):
+                if (key, version) not in seen:
+                    seen.add((key, version))
+                    mgr = manager or line_manager or ("dpkg" if (pattern, key) in DPKG_PACKAGES else "rpm")
+                    found.append(asset(key, version, "import", f"{host} · 패키지 {pkg}",
+                                       distro=bool(DISTRO_RE.search(version)),
+                                       detail={"host": host, "package": pkg, "manager": mgr}))
+                break
+    kernel = info["kernel"].strip()
+    if kernel and re.match(r"\d+\.\d+", kernel):
+        found.append(asset("linux-kernel", kernel, "import", f"{host} · 실행 중인 커널",
+                           distro=bool(re.search(r"-\d|-[a-z]", kernel)),
+                           detail={"host": host, "package": "linux-image-" + kernel, "uname": kernel,
+                                   "manager": manager or ("rpm" if re.search(r"\.el\d|\.fc\d|amzn", kernel) else "dpkg")}))
+    for a in found:
+        a["collected_at"] = stamp
+        # Stable ids keep per-asset action statuses when the same server's list is uploaded again.
+        a["id"] = "import-" + re.sub(r"[^\w.-]", "_", f"{host}-{a['key']}-{a['detail']['package']}")[:140]
+    summary = {"host": host, "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
+               "kernel": kernel[:80], "manager": manager or "", "packages": len(info["packages"]),
+               "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"]}
+    with LOCK:
+        data = load()
+        imports = [x for x in data.get("imports", []) if x.get("host") != host]
+        if len(imports) >= MAX_HOSTS:
+            raise ValueError(f"가져온 서버는 최대 {MAX_HOSTS}대입니다. 사용하지 않는 서버를 삭제하세요.")
+        data["assets"] = [a for a in data["assets"]
+                          if not (a.get("source") == "import" and (a.get("detail") or {}).get("host") == host)] + found
+        data["imports"] = sorted(imports + [summary], key=lambda x: x["host"].lower())
+        save(data)
+    return data
+
+
+def delete_import(host):
+    host = clean_host(host)
+    with LOCK:
+        data = load()
+        before = len(data.get("imports", []))
+        data["imports"] = [x for x in data.get("imports", []) if x.get("host") != host]
+        if len(data["imports"]) == before:
+            raise ValueError("가져온 서버 목록에 없습니다.")
+        data["assets"] = [a for a in data["assets"]
+                          if not (a.get("source") == "import" and (a.get("detail") or {}).get("host") == host)]
+        save(data)
+    return data
 
 
 def delete(asset_id):
