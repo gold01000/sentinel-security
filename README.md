@@ -8,7 +8,7 @@ Open WebUI를 통해 로컬 LLM의 검토 의견을 추가할 수 있습니다.
 ## 실행
 
 ```bash
-cd /home/gold0100/mogef_llm/security
+cd sentinel-security   # 저장소를 받은 폴더
 python3 run.py
 ```
 
@@ -26,6 +26,9 @@ DNS 이름으로 접속할 때는 Host 검증을 위해 이름을 명시합니�
 chmod +x scripts/install_systemd_service.sh
 ./scripts/install_systemd_service.sh
 ```
+
+서비스는 스크립트를 실행한 계정과 저장소 위치로 설치됩니다(`systemd/sentinel-security.service`는 틀이며
+스크립트가 계정·경로를 채웁니다). 다른 계정으로 실행하려면 `SENTINEL_USER=<계정> ./scripts/install_systemd_service.sh`.
 
 상태와 로그는 다음 명령으로 확인합니다.
 

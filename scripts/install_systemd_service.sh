@@ -10,7 +10,22 @@ if [[ ! -f "$unit_source" ]]; then
   exit 1
 fi
 
-sudo install -o root -g root -m 0644 "$unit_source" "$unit_target"
+# Run as the user who installs, unless SENTINEL_USER names another account.
+service_user="${SENTINEL_USER:-$(id -un)}"
+service_group="$(id -gn "$service_user")"
+if [[ "$service_user" == "root" ]]; then
+  echo "root로 실행하지 않습니다. 일반 사용자로 실행하거나 SENTINEL_USER=<계정>을 지정하세요." >&2
+  exit 1
+fi
+if [[ "$project_dir" == *"|"* ]]; then
+  echo "프로젝트 경로에 '|' 문자가 있어 설치할 수 없습니다: $project_dir" >&2
+  exit 1
+fi
+rendered="$(mktemp)"
+trap 'rm -f "$rendered"' EXIT
+sed -e "s|@SERVICE_USER@|$service_user|g" -e "s|@SERVICE_GROUP@|$service_group|g" \
+    -e "s|@PROJECT_DIR@|$project_dir|g" "$unit_source" > "$rendered"
+sudo install -o root -g root -m 0644 "$rendered" "$unit_target"
 sudo systemctl daemon-reload
 # Release port 8787 if Sentinel was started manually with python/nohup.
 pkill -INT -f '^python3 run.py( --port 8787)?$' 2>/dev/null || true

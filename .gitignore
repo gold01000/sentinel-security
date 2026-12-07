@@ -7,3 +7,6 @@ playwright-report/
 .env
 nohup.out
 보안점검 안내서.pdf
+
+# 내부 작업 메모 (저장소에 넣지 않음)
+/분석 결과 기존 스캐너 연동 스킬과 API.txt
