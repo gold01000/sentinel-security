@@ -108,10 +108,38 @@ HTML 파일(`.html`·`.htm`·`.xhtml`, 최대 30 MB)은 `<script>` 블록과 Bas
 - Sentinel이 점검 폴더 안의 해당 파일에서 지목된 행 ±25줄을 잘라 마스킹한 뒤(인증정보 형식·비밀번호 대입값·개인정보) 모델에 보냅니다.
   모델에는 도구를 주지 않으며, 점검 폴더 밖 경로·심볼릭 링크·내장 코드는 발췌하지 않습니다.
 - 비밀정보(Gitleaks)·개인정보·의존성 결과는 원문 노출 위험이나 코드 맥락 부재 때문에 판정 대상에서 제외합니다.
-- 판정은 **확인됨 · 추가 확인 필요 · 오탐 추정** 중 하나이며, 근거 행, 확인할 사실, 최소 수정 방향을 함께 표시합니다.
+- 판정은 보안점검 안내서의 다섯 가지 **확정 · 유력 · 정보 부족 · 취약점 아님 · 참고** 중 하나입니다.
+  근거 행, 확인할 사실, 최소 수정 방향을 함께 표시하고, 확정·유력에는 심각도 근거(공격 난이도·인증 필요 여부·영향 범위)와
+  확실한 경우에만 CWE를 붙입니다.
   판정 기준은 [Cloudflare security-audit skill](https://github.com/cloudflare/security-audit-skill)(MIT)의 원칙을 따릅니다:
-  낮은 신뢰 입력 → 위험 지점 → 빠진 통제 → 구체적 피해를 코드에서 짚을 수 있어야 확인, 발췌 밖 사실에 달린 결론은 추가 확인 필요.
-- 판정은 참고 의견입니다. 스캐너 심각도를 바꾸거나 결과를 숨기지 않습니다. 오탐 추정도 사람이 확인한 뒤 제외하세요.
+  낮은 신뢰 입력 → 위험 지점 → 빠진 통제 → 구체적 피해를 코드에서 짚을 수 있어야 확정, 발췌 밖 사실에 달린 결론은 정보 부족.
+- 판정받지 못한 발견은 결과 화면에 **판정 없음 N건**과 사유(판정 대상이 아닌 점검, 행 번호 없음, 한도 초과, 응답 오류 등)로 표시합니다.
+- 판정은 참고 의견입니다. 스캐너 심각도를 바꾸거나 결과를 숨기지 않습니다. '취약점 아님'도 사람이 확인한 뒤 제외하세요.
+
+### 표준 매핑과 심각도 근거
+
+모든 발견에 `cwe`·`owasp`(OWASP Top 10) 필드와 `severity_basis`(심각도 근거 한 줄)가 붙습니다.
+
+- Semgrep은 규칙 메타데이터의 CWE·OWASP와 악용 가능성·영향·규칙 신뢰도를 그대로 씁니다.
+- Trivy 취약점은 제공된 CWE(없으면 CWE-1395)와 A06, 비밀정보 계열은 CWE-798처럼 근거가 분명한 것만 매핑합니다
+  (`security_app/standards.py`).
+- 근거가 없는 항목(개발 보안수칙의 정책 항목 등)은 **매핑 불확실**로 표시하고 번호를 만들지 않습니다.
+
+### 전체 검토에 전달하는 코드 구조 요약
+
+LLM 분석을 켜고 소스를 점검하면, 전체 검토 전에 정규식으로 만든 코드 구조 요약(`overview`)을 보고서에 저장하고 모델에 함께 보냅니다:
+파일 구성·언어, 의존성 매니페스트, 진입점(라우트·CLI·예약 작업·웹훅), 민감 처리 위치(DB·명령 실행·파일·업로드·역직렬화·
+템플릿·리다이렉트·외부 호출·암호화·로깅), 보안장치 위치(인증·인가, 입력 검증, CSRF, 요청 제한).
+소스 원문은 보내지 않습니다. 요약에 없는 구조는 '미확인'으로 쓰도록 지시합니다.
+프레임워크별 라우팅·미들웨어·설정 기반 인가는 누락될 수 있습니다.
+
+### 점검 이력 보존과 업로드 소스 정리
+
+- LLM에 보낸 모든 요청(건별 판정·전체 검토·결과 질문)의 마스킹된 메시지와 응답(추론 내용 포함), 오류를
+  `.security-data/llm-logs/<작업 ID>.json`에 남깁니다. 결과 화면의 **LLM 대화 기록**으로 내려받을 수 있습니다.
+- **설정 → 업로드 소스 보관 기간**(기본 7일)이 지난 ZIP·폴더 업로드를 서버 시작 시와 점검 종료 시 삭제합니다.
+  0이면 점검이 끝나는 즉시, -1이면 자동 삭제하지 않습니다. 점검 결과와 LLM 대화 기록은 남습니다.
+- Open WebUI 쪽 기록은 Sentinel이 지우지 않습니다. Open WebUI 설정에서 별도로 관리하세요.
 
 ### 개발 보안수칙 (소스코드 점검)
 
@@ -236,17 +264,22 @@ KISA·NCSC 등에서 받은 보안권고문을 등록하면 영향 제품·버�
 판정해 조치 계획과 이행 현황을 관리합니다. 왼쪽 메뉴의 **보안권고 대응**에서 사용합니다.
 
 1. **권고문 등록**: 텍스트 PDF(HWP 변환본 포함) 또는 본문 붙여 넣기. PDF 추출에는 `pdftotext`(poppler-utils)가 필요합니다.
-   배포 추적 워터마크(수신자 ID·IP·이름)와 쪽 꼬리말은 제거하고 저장하며 원본 파일은 보관하지 않습니다.
-2. **추출 결과 확인**: CVE·심각도·참고 URL·`제품 | 영향받는 버전 | 패치 버전` 표를 규칙 기반으로 추출합니다.
+   배포 추적 워터마크(수신자 ID·IP·이름, 쪽 가장자리의 `이름 / 번호 /`)와 쪽 꼬리말은 제거하고 저장하며 원본 파일은 보관하지 않습니다.
+2. **추출 결과 확인**: CVE·심각도·참고 URL·`제품 | 영향받는 버전 | 패치(수정·해결) 버전` 표를 규칙 기반으로 추출합니다.
+   표는 목차 기호(❶·➋ 등)가 아니라 "영향받는 버전" 머리글이 있는 구역에서 찾습니다. 제품명 소제목("가. GPU Display Driver
+   (Linux)")은 CVE 번호가 없어도 구역으로 나눕니다.
    권고문 자체의 오류(제목·파일명 건수 불일치, 제품명 오타, 패치 버전이 영향 범위 안에 있는 표, 상한·패치 버전 불일치,
    한 칸의 복수 패치 버전)를 경고합니다. **사람이 원문과 대조해 확인 완료를 저장해야 판정할 수 있습니다.**
+   제품이 하나도 추출·지정되지 않으면 확인 완료와 판정을 막습니다("해당 0건"이 영향 없음으로 오해되지 않도록).
 3. **자산**: [이 서버·Docker 수집]은 고정된 조회 명령만 셸 없이 실행합니다
-   (`dpkg-query`/`rpm`, `uname -r`, `git --version`, `docker ps`, `docker inspect`의 이미지 환경변수·라벨).
+   (`dpkg-query`/`rpm`, `uname -r`, `git --version`, `nvidia-smi --query-gpu=name,driver_version`,
+   `docker ps`, `docker inspect`의 이미지 환경변수·라벨).
    다른 서버는 그 서버에서 만든 **패키지 목록 파일**을 올립니다(아래). 네트워크 장비는 직접 등록하거나
    CSV(이름, 제품, 버전, 위치[, 배포판])로 가져옵니다.
 4. **판정**: 해당 / 패치됨 / 해당 없음 / 확인 필요. 권고문 표에 모순이 있는 행, 목록에 없는 계열,
    복수 패치 버전, 배포판 패키지(Ubuntu·RHEL 등은 버전 번호를 올리지 않고 보안 수정을 역포팅할 수 있음)는
    자동으로 "해당"이라 단정하지 않고 확인 필요로 분류합니다.
+   NVIDIA GPU 드라이버 권고는 아래 [NVIDIA GPU 드라이버](#nvidia-gpu-드라이버)를 참고하세요.
 5. **조치**: 자산 종류별 조치 계획(이미지 교체·패키지 업데이트·재부팅·공급사 패치)을 제시합니다.
    **Sentinel은 명령을 실행하지 않습니다.** 조치 상태(조치 중·완료·예외)와 메모를 기록하고,
    다시 판정했을 때 패치가 확인되면 "재판정으로 확인"으로 자동 표시합니다. 이행 현황은 CSV로 내려받습니다.
@@ -259,9 +292,9 @@ Sentinel은 다른 서버에 접속하지 않습니다. 점검할 서버에서 �
 
 ```bash
 # Ubuntu·Debian
-{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: dpkg"; dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n'; } > packages-$(hostname).txt
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: dpkg"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n'; } > packages-$(hostname).txt
 # RHEL·Rocky·CentOS·Amazon Linux
-{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: rpm"; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tii\n'; } > packages-$(hostname).txt
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: rpm"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tii\n'; } > packages-$(hostname).txt
 ```
 
 - `dpkg -l`, `rpm -qa` 기본 출력도 읽습니다(이 경우 커널은 판정하지 않음). 최대 8 MB, 서버 500대.
@@ -271,6 +304,34 @@ Sentinel은 다른 서버에 접속하지 않습니다. 점검할 서버에서 �
   자산 ID가 유지되어 조치 상태가 이어집니다. [이 서버·Docker 수집]은 가져온 서버를 건드리지 않습니다.
 - 조치 계획에는 서버 이름을 붙이고 RHEL 계열이면 `dnf`와 Red Hat CVE 페이지를 안내합니다.
 - 목록은 만든 시점 기준입니다. 업데이트 후에는 목록을 다시 받아 올리세요.
+
+#### NVIDIA GPU 드라이버
+
+- `R580 580.178.04 미만`은 "580 이상 580.178.04 미만"으로, vGPU 표의 `19.5 (580.159.03) 이하`는 괄호 안 드라이버 버전으로 읽습니다.
+- 드라이버는 Linux·Windows를 다른 제품으로 판정합니다. 이 서버는 `nvidia-smi`로 실제 로드된 드라이버를,
+  다른 Linux 서버는 목록 파일의 `# gpu:` 줄(없으면 `nvidia-driver-*` 패키지)을, Windows는 PowerShell 수집의 GPU 줄을 씁니다.
+  Windows가 표시하는 `32.0.15.8278`은 NVIDIA 버전 `582.78`로 바꿉니다.
+- 같은 계열(R580)이라도 제품군(GeForce / RTX·Quadro·NVS / Tesla)마다 해결 버전이 다르면 GPU 이름으로 제품군을 가립니다.
+  GPU 이름을 모르면 "확인 필요"로 두고 제품군별 해결 버전을 보여 줍니다. Linux는 버전 앞자리가 계열 번호와 같아야 해당 계열로 봅니다.
+- vGPU(Guest Driver·Virtual GPU Manager)는 가상화 환경별로 버전이 달라 자동 판정하지 않고 "확인 필요" 한 건으로 표시합니다.
+
+#### Windows Server
+
+Windows에는 통합 패키지 관리자가 없어서, 화면의 **Windows Server** PowerShell 명령을 붙여 넣어 실행하면
+`packages-<컴퓨터 이름>.txt`에 다음 내용을 저장합니다. 관리자 권한은 필요 없으며, 권한이 없는 폴더는 건너뜁니다.
+
+- 설치 프로그램 목록(레지스트리 Uninstall 키): Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js,
+  Python, Jenkins, Redis를 표시 이름으로 인식합니다. Python은 표시 이름의 버전을 씁니다.
+- Program Files 안의 OpenSSL DLL(`libssl*`, `libcrypto*`, `ssleay32`, `libeay32`) 파일 버전:
+  프로그램에 포함된 OpenSSL을 폴더별 자산으로 등록하고 위치에 프로그램 이름을 적습니다.
+  조치 계획은 DLL을 직접 바꾸지 말고 프로그램 공급사의 업데이트를 적용하도록 안내합니다.
+  OpenSSL 1.x DLL의 파일 버전(`1.1.1.23`)은 문자 버전(`1.1.1w`)으로 바꿉니다.
+- `ssh -V` 결과와 sshd 서비스 상태: Windows에 포함된 OpenSSH(`System32\OpenSSH`)는 Windows 업데이트로
+  수정되어도 버전이 그대로일 수 있어, 영향 범위여도 '확인 필요'로 판정하고 Microsoft 보안 공지를 안내합니다.
+- 다른 드라이브에 설치한 프로그램은 명령 첫 줄 `$dirs`에 폴더를 추가하세요.
+- Windows 자체 보안 업데이트(KB), Docker Desktop, 압축 파일로 설치한 nginx·Apache·PHP는 판정하지 않습니다.
+  이런 제품은 **자산 직접 등록**이나 CSV로 넣으세요.
+- `>`로 저장해 UTF-16이 된 파일도 읽습니다.
 
 영향 버전 표기: `19.2.0 이상, 19.2.8 미만`, `16.16 미만`(16 계열), `9.18`(9.18 계열), `9.16 이하`(9.16 계열과 그 이전).
 권고문·자산은 `.security-data/advisories/`, `.security-data/assets.json`에 저장됩니다.

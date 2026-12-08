@@ -4,20 +4,24 @@ import json
 import os
 import pathlib
 import secrets
+import shutil
 import stat
 import threading
+import time
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = pathlib.Path(os.environ.get("SECURITY_DATA_DIR", ROOT / ".security-data")).resolve()
 DEFAULT_SETTINGS = {"base_url": "http://localhost:3000", "api_key": "", "model": "",
                     "llm_enabled": False, "timeout": 120, "max_tokens": 2048,
-                    "source_path": "", "site_url": "", "target_name": "내 프로젝트", "approved_hosts": ""}
+                    "source_path": "", "site_url": "", "target_name": "내 프로젝트", "approved_hosts": "",
+                    # 업로드한 소스 보관 기간(일). 0: 점검이 끝나면 바로 삭제, -1: 자동 삭제 안 함
+                    "upload_retention_days": 7}
 LOCK = threading.RLock()
 
 
 def prepare():
-    for p in [DATA, DATA / "uploads", DATA / "reports"]:
+    for p in [DATA, DATA / "uploads", DATA / "reports", DATA / "llm-logs"]:
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
         p.chmod(0o700)
 
@@ -63,6 +67,42 @@ def resolve_source(value):
     if not p.is_dir():
         raise ValueError("존재하는 소스코드 디렉터리를 선택하세요.")
     return p
+
+
+def upload_folder_of(path):
+    """Return the top-level upload folder that contains ``path``, or None if it is not an upload."""
+    try:
+        relative = pathlib.Path(path).resolve().relative_to(DATA / "uploads")
+    except (OSError, ValueError):
+        return None
+    return DATA / "uploads" / relative.parts[0] if relative.parts else None
+
+
+def remove_upload(folder):
+    """Delete one upload folder (only direct children of the uploads directory)."""
+    folder = pathlib.Path(folder)
+    if folder.parent != DATA / "uploads" or folder.is_symlink() or not folder.is_dir():
+        return False
+    shutil.rmtree(folder)
+    return True
+
+
+def cleanup_uploads(days, keep=(), now=None):
+    """Delete upload folders older than ``days`` days, except those in ``keep``. Returns the names deleted."""
+    if days is None or days < 0:
+        return []
+    keep = {pathlib.Path(k).resolve() for k in keep if k}
+    cutoff = (now or time.time()) - days * 86400
+    removed = []
+    for folder in sorted((DATA / "uploads").iterdir()) if (DATA / "uploads").is_dir() else []:
+        try:
+            if folder.resolve() in keep or folder.stat().st_mtime > cutoff:
+                continue
+            if remove_upload(folder):
+                removed.append(folder.name)
+        except OSError:
+            continue
+    return removed
 
 
 def browse_source(value=""):
@@ -123,7 +163,6 @@ def upload_folder(files):
                 os.chmod(destination, 0o600)
                 out.write(raw)
     except (OSError, ValueError) as e:
-        import shutil
         if folder.exists():
             shutil.rmtree(folder)
         raise ValueError(f"폴더 업로드 실패: {e}") from e
@@ -172,7 +211,6 @@ def upload_zip(encoded):
             if not any(p.is_file() for p in folder.rglob("*")):
                 raise ValueError("ZIP에 소스 파일이 없습니다.")
     except (zipfile.BadZipFile, OSError, RuntimeError, ValueError) as e:
-        import shutil
         if folder.exists():
             shutil.rmtree(folder)
         raise ValueError(f"ZIP 업로드 실패: {e}") from e

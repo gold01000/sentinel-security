@@ -29,7 +29,16 @@ KNOWN_PRODUCTS = {
     "docker": ("Docker Engine", r"\bdocker\b", ["docker"]),
     "jenkins": ("Jenkins", r"jenkins", ["jenkins"]),
     "sudo": ("sudo", r"\bsudo\b", []),
+    # NVIDIA advisories list Linux and Windows drivers in separate tables with different version lines.
+    "nvidia-vgpu": ("NVIDIA vGPU 소프트웨어", r"\bvGPU\b|Virtual\s*GPU", []),
+    "nvidia-driver-linux": ("NVIDIA GPU 드라이버 (Linux)", r"GPU\s*Display\s*Driver\s*\(\s*Linux\s*\)", []),
+    "nvidia-driver-windows": ("NVIDIA GPU 드라이버 (Windows)", r"GPU\s*Display\s*Driver\s*\(\s*Windows\s*\)", []),
 }
+# Products judged only by a person: the version in the table does not identify what is installed.
+REVIEW_ONLY = {"nvidia-vgpu": "vGPU는 가상화 환경(Guest Driver·Virtual GPU Manager)별로 버전이 달라 자동 판정하지 않습니다."}
+# NVIDIA GPU product lines named in advisory rows, and how to recognize them in a GPU name.
+GPU_LINES = {"geforce": r"GeForce", "rtx": r"Quadro|\bNVS\b|\bRTX\b(?!.*GeForce)", "tesla": r"Tesla"}
+DATACENTER_GPU_RE = re.compile(r"Tesla|\b(?:[ABHLT]\d{1,3}S?|GB\d{2,3}|GH\d{2,3}|B\d{3})\b")
 OPS = {"이상": ">=", "초과": ">", "미만": "<", "이하": "<="}
 # OpenSSL-style letter suffixes (1.1.1zj, 1.0.2zs) and pre/post tags (9.8p1, 2.0rc1) are kept.
 VERSION_TOKEN = r"\d+(?:\.\d+)*(?:[a-z]{1,3}\d*(?![a-z]))?"
@@ -37,10 +46,19 @@ PRERELEASE_RE = re.compile(r"^(?:alpha|beta|rc|dev|pre|a(?=\d)|b(?=\d))")
 VER_EXPR_RE = re.compile(rf"({VERSION_TOKEN})\s*(이상|초과|미만|이하)?")
 VERSION_CELL_RE = re.compile(rf"^(?:{VERSION_TOKEN})(?:\s*(?:이상|초과|미만|이하))?(?:\s*,?\s*(?:{VERSION_TOKEN})\s*(?:이상|초과|미만|이하))?$")
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}")
-WATERMARK_RE = re.compile(r"xxx\.xxx\.\d{1,3}\.\d{1,3}|ncti-\d+|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\s+\S+\.\s+\d{4}\.\d{2}\.\d{2}")
+WATERMARK_RE = re.compile(r"xxx\.xxx\.\d{1,3}\.\d{1,3}|ncti-\d+|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\s+\S+\.\s+\d{4}\.\d{2}\.\d{2}"
+                          # Downloader stamp at the page edge: "이름 / 20261208154658401 /"
+                          r"|^\s*[^\s/]{1,20}\s*/\s*\d{14,20}\s*/?\s*$")
 DATE_RE = re.compile(r"\[\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\s*\]")
 SEVERITY_RE = re.compile(r"(Critical|High|Medium|Low|긴급|높음|중간|낮음)\s*,?\s*(CVSS\s*v?\d(?:\.\d)?\s*\d+(?:\.\d)?)?", re.I)
 SECTION2_RE = re.compile(r"[❷➋②]")
+SECTION_ANY_RE = re.compile(r"^\s*[❶-❿➊-➓①-⑩]")
+TABLE_HEADER_RE = re.compile(r"영향\s?받는\s*버전")
+FIXED_HEADER_RE = re.compile(r"(?:패치|수정|해결)\s*버전")
+# "R580 580.178.04 미만": NVIDIA driver branch before the version.
+BRANCH_CELL_RE = re.compile(r"^R(\d{3})\s+(.+)$")
+# "19.5 (580.159.03) 이하": product release with the driver version in parentheses.
+PAREN_CELL_RE = re.compile(rf"^{VERSION_TOKEN}\s*\(\s*({VERSION_TOKEN})\s*\)\s*(.*)$")
 SECTION3_RE = re.compile(r"[❸➌③]")
 SUBSECTION_RE = re.compile(r"^\s*([가나다라마바사아자차카타파하])\.\s*(.*)$")
 STATUS_LABELS = {"affected": "해당", "patched": "패치됨", "not_affected": "해당 없음", "review": "확인 필요"}
@@ -199,7 +217,7 @@ def split_columns(line):
 def parse_table_lines(lines, default_label=""):
     """Parse '제품 | 영향받는 버전 | 패치 버전' tables in layout text into rows."""
     header_pos = None
-    rows, pending = [], None
+    rows, pending, carry = [], None, ""
 
     def finalize():
         nonlocal pending
@@ -207,10 +225,30 @@ def parse_table_lines(lines, default_label=""):
             rows.append(pending)
         pending = None
 
+    def attach_label(label):
+        """A label line without versions: continue a label ending in ',' or name the rows of a merged cell."""
+        nonlocal carry
+        last = next((r for r in reversed(rows) if r["label"]), None)
+        if last and last["label"].endswith(","):
+            old = last["label"]
+            for r in rows:
+                if r["label"] == old:
+                    r["label"] = old + " " + label
+            return
+        start = len(rows)
+        while start > 0 and not rows[start - 1]["label"]:
+            start -= 1
+        if start < len(rows):  # merged cells are vertically centred: the rows above share the label
+            for r in rows[start:]:
+                r["label"] = label
+        else:
+            carry = label
+
     for line in lines:
-        if "영향받는 버전" in line or "영향 받는 버전" in line:
+        if TABLE_HEADER_RE.search(line):
             a = line.find("영향")
-            f = line.find("패치 버전") if "패치 버전" in line else line.find("수정 버전")
+            fm = FIXED_HEADER_RE.search(line)
+            f = fm.start() if fm else -1
             header_pos = (a, f if f > 0 else a + 25)
             label_cols = [c for c in split_columns(line[:a]) if c[1] not in ("제품", "제품명")
                           and not re.search(r"CVE|번호|구분|^No\.?$", c[1], re.I)]
@@ -224,6 +262,7 @@ def parse_table_lines(lines, default_label=""):
             continue
         label, versions = "", []
         for start, text in cols:
+            text = version_cell(text)
             if VERSION_CELL_RE.match(text) and ("." in text or re.search("이상|초과|미만|이하", text)):
                 versions.append((start, text))
             elif re.search(r"[A-Za-z가-힣]", text) and not CVE_RE.search(text):
@@ -231,7 +270,12 @@ def parse_table_lines(lines, default_label=""):
         if not versions:
             if label and pending is not None and not pending["label"]:
                 pending["label"] = label
+            elif label and not re.search(r"\d+\.\d|이상|이하|미만|초과|버전", label):  # notes, not product names
+                attach_label(label)
             continue
+        if not label and carry:
+            label = carry
+        carry = ""
         affected, fixed = "", []
         mid = (header_pos[0] + header_pos[1]) / 2 + 4
         for start, text in versions:
@@ -273,8 +317,24 @@ def parse_table_lines(lines, default_label=""):
     for block in blocks:
         name = next((r["label"] for r in block if r["label"]), default_label)
         for r in block:
-            r["label"] = r["label"] or name
+            r["label"] = (r["label"] or name).rstrip(", ")
     return rows, default_label
+
+
+def version_cell(text):
+    """Rewrite NVIDIA-style cells to plain version expressions; other text is returned unchanged.
+
+    'R580 580.178.04 미만' → '580 이상 580.178.04 미만' (the branch is the lower bound),
+    '19.5 (580.159.03) 이하' → '580.159.03 이하', '19.6 (580.178.04)' → '580.178.04'.
+    """
+    m = PAREN_CELL_RE.match(text)
+    if m:
+        text = (m.group(1) + " " + m.group(2)).strip()
+    m = BRANCH_CELL_RE.match(text)
+    if m and VERSION_CELL_RE.match(m.group(2)):
+        rest = m.group(2)
+        return rest if re.search(r"이상|초과", rest) or not re.search(r"미만|이하", rest) else f"{m.group(1)} 이상 {rest}"
+    return text
 
 
 def tidy_rows(rows, product_label):
@@ -309,8 +369,15 @@ def parse_advisory(text, source_name=""):
     else:
         record["title"] = next((l.strip() for l in lines if l.strip()), source_name)
     record["cves"] = list(dict.fromkeys(CVE_RE.findall(text)))
-    s2 = next((i for i, l in enumerate(lines) if SECTION2_RE.search(l)), len(lines))
-    s3 = next((i for i, l in enumerate(lines) if SECTION3_RE.search(l) and i > s2), len(lines))
+    # The version table lives in the numbered section that holds the "영향받는 버전" header. Advisories number
+    # sections differently (➋ in most, ❶ when the summary is a box), so find the header first.
+    header = next((i for i, l in enumerate(lines) if TABLE_HEADER_RE.search(l)), None)
+    if header is not None:
+        s2 = next((i for i in range(header, -1, -1) if SECTION_ANY_RE.match(lines[i])), header - 1)
+        s3 = next((i for i in range(header + 1, len(lines)) if SECTION_ANY_RE.match(lines[i])), len(lines))
+    else:
+        s2 = next((i for i, l in enumerate(lines) if SECTION2_RE.search(l)), len(lines))
+        s3 = next((i for i, l in enumerate(lines) if SECTION3_RE.search(l) and i > s2), len(lines))
     summary = lines[:s2]
     # Severity per CVE from the summary table.
     sev_found = []
@@ -331,7 +398,7 @@ def parse_advisory(text, source_name=""):
     sections, current = [], None
     for line in body:
         m = SUBSECTION_RE.match(line)
-        if m and CVE_RE.search(m.group(2)):
+        if m and (CVE_RE.search(m.group(2)) or product_key(m.group(2))):
             current = {"heading": m.group(2).strip(), "lines": []}
             sections.append(current)
         elif current is not None:
@@ -341,15 +408,19 @@ def parse_advisory(text, source_name=""):
     covered = set()
     for sec in sections:
         cves = CVE_RE.findall(sec["heading"])
+        if not cves and not CVE_RE.search(sec["heading"]) and len(sections) > 1:
+            cves = list(dict.fromkeys(CVE_RE.findall(" ".join(sec["lines"])))) or record["cves"]
         if len(sections) == 1 and (not cves or "등" in sec["heading"]):
             cves = record["cves"]
         covered.update(cves)
         rows, default_label = parse_table_lines(sec["lines"])
         summary_text = " ".join(l for l in summary if any(c in l for c in cves))
-        fallback_key = product_key(default_label) or product_key(summary_text) or product_key(" ".join(sec["lines"]))
+        fallback_key = (product_key(sec["heading"]) or product_key(default_label) or product_key(summary_text)
+                        or product_key(" ".join(sec["lines"])))
         by_key = {}
         for r in rows:
-            key = product_key(r["label"]) or fallback_key
+            key = (product_key(sec["heading"]) if product_key(sec["heading"]).startswith("nvidia-") else "") \
+                or product_key(r["label"]) or fallback_key
             by_key.setdefault(key, []).append(r)
         for key, krows in by_key.items():
             plabel = KNOWN_PRODUCTS[key][0] if key in KNOWN_PRODUCTS else krows[0]["label"]
@@ -379,7 +450,7 @@ def parse_advisory(text, source_name=""):
             cve_lines.append((i, list(dict.fromkeys(CVE_RE.findall(re.sub(r"https?://\S+", " ", line)) or CVE_RE.findall(line))),
                               "://" in line))
         tail = split_columns(line)[-1][1] if split_columns(line) else ""
-        if urls and urls[-1][1].endswith("/") and urls[-1][0] < i <= urls[-1][0] + 2 \
+        if urls and urls[-1][1].endswith(("/", "&", "?", "=")) and urls[-1][0] < i <= urls[-1][0] + 2 \
                 and re.fullmatch(r"[\w.\-?=&%#]+(?:/[\w.\-?=&%#]*)*", tail) and not CVE_RE.search(tail) and not tail.isdigit():
             urls[-1][1] += tail
     for i, url in urls:
@@ -454,12 +525,62 @@ def row_issues(row):
 
 # ---------------------------------------------------------------- matching
 
+def gpu_line(name):
+    """NVIDIA product line of a GPU name: 'geforce', 'rtx' (RTX/Quadro/NVS), 'tesla' (data centre) or ''."""
+    name = name or ""
+    if re.search(GPU_LINES["geforce"], name, re.I):
+        return "geforce"
+    if DATACENTER_GPU_RE.search(name):
+        return "tesla"
+    if re.search(GPU_LINES["rtx"], name, re.I):
+        return "rtx"
+    return ""
+
+
+def row_lines(label):
+    return {line for line, pattern in GPU_LINES.items() if re.search(pattern, label or "", re.I)}
+
+
+def gpu_rows(rows, asset, version):
+    """Rows that apply to this GPU driver asset, and a note when the GPU line decides the target.
+
+    With a known GPU line only rows naming that line (or no line) apply. With an unknown line, rows of the
+    same driver branch that disagree on the fixed version make the result a person's call.
+    """
+    line = (asset.get("detail") or {}).get("gpu_line", "")
+    if line and any(line in row_lines(x["row"].get("label")) for x in rows):
+        return [x for x in rows if line in row_lines(x["row"].get("label")) or not row_lines(x["row"].get("label"))], ""
+    inside = [x for x in rows if in_scope(version, x["scope"])]
+    if not inside:
+        return rows, ""
+    branch = inside[0]["scope"]["lo"]
+    targets = {}
+    for x in rows:
+        if x["scope"]["lo"] == branch:
+            targets.setdefault(", ".join(x["fixed"]), []).append(x["row"].get("label") or "전체")
+    if len(targets) > 1:
+        text = " · ".join(f"{'/'.join(dict.fromkeys(labels))} {fixed}" for fixed, labels in targets.items())
+        return rows, f"GPU 제품군에 따라 해결 버전이 다릅니다({text}). GPU 모델을 확인하세요."
+    return rows, ""
+
+
 def assess(advisory, assets):
     """Compare confirmed advisory products with assets. Returns result rows."""
     results = []
     for product in advisory.get("products", []):
         key = product.get("key")
         if not key:
+            continue
+        if key in REVIEW_ONLY:
+            label = product.get("label") or KNOWN_PRODUCTS.get(key, (key,))[0]
+            rows_text = "; ".join(f"{r.get('label') or ''} {r.get('affected') or ''} → {r.get('fixed') or ''}".strip()
+                                  for r in product.get("rows", [])[:8])
+            results.append({"asset_id": "review-only-" + key, "asset": label, "location": "사용 환경 직접 확인",
+                            "product": key, "product_label": label, "cves": product.get("cves", []), "version": "",
+                            "source": "advisory", "distro": False, "target": "", "status": "review",
+                            "reason": REVIEW_ONLY[key] + (" 권고 표: " + rows_text if rows_text else ""),
+                            "plan": ["해당 제품을 운영하는지 확인하고, 운영 중이면 환경별 버전을 권고 표의 해결 버전과 대조",
+                                     "해당하지 않으면 조치 상태를 '예외'로 두고 사유(미운영)를 기록"]})
             continue
         rows = []
         for r in product.get("rows", []):
@@ -478,11 +599,17 @@ def assess(advisory, assets):
                 res["reason"] = "자산 버전을 알 수 없습니다."
                 results.append(res)
                 continue
-            match = next((x for x in rows if in_scope(version, x["scope"])), None)
+            arows, gpu_note = gpu_rows(rows, asset, version) if key.startswith("nvidia-driver") else (rows, "")
+            candidates = [x for x in arows if in_scope(version, x["scope"])]
+            match = candidates[0] if candidates else None
             if match:
                 fx = match["fixed"]
                 res["target"] = ", ".join(fx)
-                if match["issues"]:
+                if gpu_note:
+                    res["target"] = ", ".join(dict.fromkeys(f for x in arows if x["scope"]["lo"] == match["scope"]["lo"]
+                                                            for f in x["fixed"]))
+                    res["status"], res["reason"] = "review", gpu_note
+                elif match["issues"]:
                     res["status"], res["reason"] = "review", "권고문 표에 모순이 있어 자동 판정하지 않습니다: " + match["issues"][0]
                 elif not fx:
                     res["status"], res["reason"] = "affected", f"영향 범위({scope_text(match['scope'])})에 해당하며 패치 버전 정보가 없습니다."
@@ -493,17 +620,28 @@ def assess(advisory, assets):
                 else:
                     res["status"], res["reason"] = "review", f"패치 버전이 여러 개({res['target']})여서 하위 계열 확인이 필요합니다."
             else:
-                all_fixed = [f for x in rows for f in x["fixed"]]
-                his = [x["scope"]["hi"] for x in rows if x["scope"]["hi"]] + all_fixed
-                los = [x["scope"]["lo"] for x in rows if x["scope"]["lo"]]
-                same_line = [f for x in rows for f in x["fixed"] if ncomponents(f) >= 2
+                all_fixed = [f for x in arows for f in x["fixed"]]
+                his = [x["scope"]["hi"] for x in arows if x["scope"]["hi"]] + all_fixed
+                los = [x["scope"]["lo"] for x in arows if x["scope"]["lo"]]
+                same_line = [f for x in arows for f in x["fixed"] if ncomponents(f) >= 2
                              and prefix(version, ncomponents(f) - 1) == prefix(f, ncomponents(f) - 1)]
-                if same_line and all(vcmp(version, f) >= 0 for f in same_line):
+                # NVIDIA rows start at their driver branch (R580 → 580): the highest branch at or below the
+                # version is the one it belongs to.
+                # On Linux the version starts with its branch (580.173.02); Windows numbers run past it (R580 → 582.78).
+                branch = max((x["scope"]["lo"] for x in arows if x["scope"]["lo"] and vcmp(version, x["scope"]["lo"]) >= 0),
+                             key=vparts, default=None) if key.startswith("nvidia-driver") else None
+                if branch and key == "nvidia-driver-linux" and version.split(".")[0] != branch:
+                    branch = None
+                branch_fixed = [f for x in arows if branch and x["scope"]["lo"] == branch for f in x["fixed"]]
+                if branch_fixed and all(vcmp(version, f) >= 0 for f in branch_fixed):
+                    res["status"], res["target"] = "patched", ", ".join(dict.fromkeys(branch_fixed))
+                    res["reason"] = f"{version} ≥ R{branch} 계열 해결 버전 {res['target']}"
+                elif same_line and all(vcmp(version, f) >= 0 for f in same_line):
                     res["status"], res["target"] = "patched", ", ".join(same_line)
                     res["reason"] = f"{version} ≥ 같은 계열 패치 버전 {res['target']}"
                 elif his and all(vcmp(version, h) >= 0 for h in his):
                     res["status"], res["reason"] = "not_affected", f"{version}은(는) 권고문의 모든 영향 범위·패치 버전보다 높습니다."
-                elif los and all(vcmp(version, lo) < 0 for lo in los) and not any(x["scope"]["lo"] is None for x in rows):
+                elif los and all(vcmp(version, lo) < 0 for lo in los) and not any(x["scope"]["lo"] is None for x in arows):
                     res["status"] = "affected"
                     res["target"] = max(all_fixed, key=vparts) if all_fixed else ""
                     res["reason"] = (f"{version}은(는) 권고문에 수정 버전이 없는 이전 계열입니다. 지원 종료 계열일 수 있으므로 "
@@ -512,7 +650,9 @@ def assess(advisory, assets):
                     res["status"], res["reason"] = "review", f"{version}이(가) 권고문 표의 어느 계열에도 해당하지 않습니다."
             if res["distro"] and res["status"] == "affected":
                 res["status"] = "review"
-                res["reason"] += " 단, 배포판 패키지는 버전 번호를 올리지 않고 보안 수정을 반영(backport)할 수 있어 배포판 보안 공지 확인이 필요합니다."
+                res["reason"] += (" 단, Windows에 포함된 OpenSSH는 Windows 업데이트로 수정이 반영되어도 버전 번호가 그대로일 수 있어 "
+                                  "Microsoft 보안 공지 확인이 필요합니다." if (asset.get("detail") or {}).get("manager") == "windows" else
+                                  " 단, 배포판 패키지는 버전 번호를 올리지 않고 보안 수정을 반영(backport)할 수 있어 배포판 보안 공지 확인이 필요합니다.")
             res["plan"] = action_plan(res, asset, advisory)
             results.append(res)
     order = {"affected": 0, "review": 1, "patched": 2, "not_affected": 3}
@@ -538,6 +678,10 @@ def action_plan(res, asset, advisory):
                    f"컨테이너를 새 이미지로 다시 생성: {container}"),
                   "이미지 태그가 특정 이전 버전으로 고정되어 있으면 compose 파일의 태그를 패치 버전으로 바꾸세요.",
                   "교체 후 Sentinel에서 [다시 판정]으로 버전을 재확인"]
+    elif res["product"].startswith("nvidia-driver"):
+        steps += nvidia_plan(res, asset, detail, target)
+    elif asset.get("source") == "import" and detail.get("manager") == "windows":
+        steps += windows_plan(res, detail, target, cves)
     elif asset.get("source") in ("local", "import") and asset.get("distro"):
         pkg = detail.get("package", "")
         rpm = detail.get("manager") == "rpm"
@@ -569,6 +713,56 @@ def action_plan(res, asset, advisory):
     if refs:
         steps.append("참고: " + " ".join(refs[:3]))
     return steps
+
+
+def nvidia_plan(res, asset, detail, target):
+    """GPU driver update steps. The driver replaces a kernel module, so a reboot is part of the plan."""
+    where = f"[{detail['host']}] " if detail.get("host") else ""
+    again = ("업데이트 후 수집 명령으로 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]" if asset.get("source") == "import"
+             else "업데이트 후 Sentinel에서 [다시 판정]")
+    gpu = f" ({detail['gpu']})" if detail.get("gpu") else ""
+    if res["product"] == "nvidia-driver-windows":
+        return [where + f"NVIDIA 드라이버{gpu}를 {target} 이상으로 설치 (https://www.nvidia.com/Download/index.aspx "
+                        "또는 서버 제조사 제공 드라이버)",
+                "GPU를 쓰는 서비스의 점검 시간을 잡고, 설치 후 재부팅",
+                where + "재부팅 후 버전 확인: nvidia-smi", again]
+    pkg = detail.get("package", "")
+    rpm = detail.get("manager") == "rpm"
+    steps = ["GPU를 쓰는 서비스(컨테이너 포함)의 점검 시간 확보: 드라이버 교체 중에는 GPU를 쓸 수 없습니다"]
+    if pkg:
+        steps += [where + (f"드라이버 업데이트: sudo dnf update {pkg}" if rpm else
+                           f"드라이버 업데이트: sudo apt-get update && sudo apt-get install --only-upgrade {pkg}"),
+                  f"저장소에 {target} 이상이 아직 없으면 배포판·NVIDIA(CUDA) 저장소의 공지를 확인하세요."]
+    else:
+        steps.append(where + f"NVIDIA 드라이버{gpu}를 {target} 이상으로 업데이트 (설치한 방식: 배포판 패키지·NVIDIA 설치 파일·CUDA 저장소)")
+    return steps + [where + "재부팅 (재부팅 전에는 이전 드라이버 모듈이 계속 사용됩니다)",
+                    where + "재부팅 후 버전 확인: nvidia-smi --query-gpu=name,driver_version --format=csv", again]
+
+
+def windows_plan(res, detail, target, cves):
+    """Steps for a Windows server asset: the program that ships the component is what gets updated."""
+    where = f"[{detail.get('host', '')}] "
+    kind = detail.get("kind")
+    if kind == "dll":
+        path = detail.get("path", "").replace("'", "''")
+        steps = [where + f"OpenSSL을 포함한 프로그램 '{detail.get('program', '')}'의 공급사에 OpenSSL {target} 이상이 들어간 "
+                         "업데이트가 있는지 확인하고 적용",
+                 "DLL 파일만 직접 바꾸지 마세요. 프로그램이 다른 버전을 기대하면 동작이 멈출 수 있습니다. "
+                 "공급사 업데이트가 없으면 공급사에 문의하고, 그동안 해당 기능의 외부 노출을 줄이세요.",
+                 where + f"업데이트 후 파일 버전 확인: (Get-Item '{path}').VersionInfo.ProductVersion"]
+    elif kind == "ssh":
+        if detail.get("inbox"):
+            steps = ["Microsoft 보안 업데이트 가이드에서 CVE 확인: "
+                     + " · ".join(f"https://msrc.microsoft.com/update-guide/vulnerability/{c}" for c in cves),
+                     where + "Windows 업데이트(누적 업데이트)를 적용하고 재부팅"]
+        else:
+            steps = [where + f"Win32-OpenSSH를 {target} 이상으로 업데이트 (https://github.com/PowerShell/Win32-OpenSSH/releases)"]
+        steps.append(where + "업데이트 후 버전 확인: ssh -V")
+    else:
+        name = detail.get("display_name", res["product_label"])
+        steps = [where + f"'{name}'을(를) 공급사 설치 파일로 {target} 이상 업데이트",
+                 where + "업데이트 후 '설정 → 앱' 또는 PowerShell 수집 명령으로 버전 확인"]
+    return steps + ["업데이트 후 PowerShell 수집 명령으로 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]"]
 
 
 def summarize(results, statuses):

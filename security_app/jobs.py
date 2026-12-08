@@ -8,9 +8,18 @@ import threading
 
 from .catalog import CATALOG, BOLA, BOPLA, PRIVACY, TRIAGE
 from .network import validate_url, scoped_url
-from .storage import DATA, atomic_json, resolve_source
+from .storage import (DATA, atomic_json, cleanup_uploads, load_settings, remove_upload, resolve_source,
+                      upload_folder_of)
 from .scanning import Scan, Cancelled, redact_tree
-from . import finding_review, llm
+from . import code_overview, finding_review, llm
+
+ACTIVE = ("queued", "running", "analyzing")
+
+
+def sweep_days(settings):
+    """Age in days after which old uploads are swept; None when automatic deletion is off."""
+    days = settings.get("upload_retention_days", 7)
+    return None if not isinstance(days, int) or days < 0 else max(days, 1)
 
 
 def now():
@@ -101,6 +110,7 @@ class Manager:
         self.lock = threading.RLock()
         self.jobs = {}
         self.events = {}
+        self.sources = {}
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="security-scan")
         for path in sorted((DATA / "reports").glob("*.json"))[-100:]:
             try:
@@ -111,6 +121,10 @@ class Manager:
                 self.jobs[job["id"]] = job
             except (ValueError, KeyError, OSError):
                 continue
+        try:
+            cleanup_uploads(sweep_days(load_settings()))
+        except (OSError, ValueError):
+            pass
 
     def update(self, identifier, patch):
         with self.lock:
@@ -137,6 +151,7 @@ class Manager:
                      options.get("username_b", ""), options.get("password_b", "")]
             self.jobs[identifier] = redact_tree(job, known)
             self.events[identifier] = threading.Event()
+            self.sources[identifier] = options.get("source_path")
             self.update(identifier, {})
             self.executor.submit(self.run, identifier, options, dict(settings))
             return self.get(identifier)
@@ -147,22 +162,16 @@ class Manager:
         try:
             self.update(identifier, {"status": "running"})
             scan.run()
-            if options["use_llm"] and options["kind"] == "source" and finding_review.candidates(scan.findings):
-                scan.checkpoint()
-                self.update(identifier, {"status": "analyzing", "review": {"status": "running"},
-                                         "message": "LLM이 코드 발견 항목을 주변 코드와 함께 판정하고 있습니다."})
+            if options["use_llm"] and options["kind"] == "source":
+                self.review(identifier, scan, options, settings)
+            if options["use_llm"] and options.get("source_path"):
                 try:
-                    summary = finding_review.review(
-                        settings, scan.findings, options["source_path"], scan.secrets,
-                        complete=lambda system, user: llm.complete(settings, system, user),
-                        checkpoint=scan.checkpoint,
-                        progress=lambda i, n: self.update(identifier, {
-                            "message": f"LLM이 코드 발견 항목을 판정하고 있습니다 ({i}/{n})."}))
+                    overview = code_overview.build(options["source_path"], scan.checkpoint)
                 except Cancelled:
                     raise
-                except Exception as e:
-                    summary = {"status": "failed", "error": redact_tree(str(e), scan.secrets)[:300]}
-                self.update(identifier, {"findings": scan.findings, "review": summary})
+                except Exception as e:  # noqa: BLE001 - the summary is optional context
+                    overview = {"error": redact_tree(str(e), scan.secrets)[:300]}
+                self.update(identifier, {"overview": redact_tree(overview, scan.secrets)})
             if options["use_llm"]:
                 scan.checkpoint()
                 self.update(identifier, {"status": "analyzing", "message": "마스킹한 결과를 Open WebUI에서 검토하고 있습니다."})
@@ -185,6 +194,47 @@ class Manager:
         finally:
             with self.lock:
                 self.events.pop(identifier, None)
+                self.sources.pop(identifier, None)
+            self.cleanup(identifier, options, settings)
+
+    def review(self, identifier, scan, options, settings):
+        """Per-finding LLM verdicts, plus coverage of findings left without one."""
+        if not finding_review.candidates(scan.findings):
+            self.update(identifier, {"review": {"status": "not_applicable", "eligible": 0, "reviewed": 0, "counts": {},
+                                                "coverage": finding_review.coverage(scan.findings)}})
+            return
+        scan.checkpoint()
+        self.update(identifier, {"status": "analyzing", "review": {"status": "running"},
+                                 "message": "LLM이 코드 발견 항목을 주변 코드와 함께 판정하고 있습니다."})
+        try:
+            summary = finding_review.review(
+                settings, scan.findings, options["source_path"], scan.secrets,
+                complete=lambda system, user, finding=None: llm.complete(
+                    settings, system, user,
+                    trace={"job": identifier, "stage": "finding_review", "finding": finding, "secrets": scan.secrets}),
+                checkpoint=scan.checkpoint,
+                progress=lambda i, n: self.update(identifier, {
+                    "message": f"LLM이 코드 발견 항목을 판정하고 있습니다 ({i}/{n})."}))
+        except Cancelled:
+            raise
+        except Exception as e:
+            summary = {"status": "failed", "error": redact_tree(str(e), scan.secrets)[:300],
+                       "coverage": finding_review.coverage(scan.findings)}
+        self.update(identifier, {"findings": scan.findings, "review": summary})
+
+    def cleanup(self, identifier, options, settings):
+        """Remove uploaded source per the retention setting (안내서: 점검 후 잔존 정보 제거)."""
+        try:
+            with self.lock:
+                busy = {upload_folder_of(s) for s in self.sources.values() if s}
+            folder = upload_folder_of(options.get("source_path")) if options.get("source_path") else None
+            if settings.get("upload_retention_days") == 0 and folder and folder not in busy and remove_upload(folder):
+                self.update(identifier, {"source_deleted_at": now()})
+            days = sweep_days(settings)
+            if days is not None:
+                cleanup_uploads(days, keep=busy)
+        except OSError:
+            pass
 
     def get(self, identifier):
         with self.lock:

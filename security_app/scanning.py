@@ -21,7 +21,7 @@ import urllib.parse
 from .catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
                       DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, CLIENT_BUNDLE, WEB_AI, DEV_RULES,
                       BY_ENGINE, BY_ID)
-from . import client_bundle as bundle_audit, dev_rules
+from . import client_bundle as bundle_audit, dev_rules, standards
 from .network import fetch, scoped_url, origin, AuthenticatedSession
 from .storage import DATA, ROOT, resolve_source
 
@@ -148,13 +148,18 @@ class Scan:
         self.update({"findings": self.findings, "checks": self.checks, "warnings": self.warnings,
                      "stats": self.stats, "message": message, "policy": self.policy})
 
-    def finding(self, skill, title, severity, location, evidence="", recommendation="", rule="", line=None, confidence="candidate"):
+    def finding(self, skill, title, severity, location, evidence="", recommendation="", rule="", line=None, confidence="candidate",
+                cwe=None, owasp=None, basis=None):
         if len(self.findings) >= MAX_FINDINGS:
             self.stats["findings_limited"] = True
             return
+        mapped_cwe, mapped_owasp = standards.classify(skill, rule, title)
+        cwe = standards.cwe_list(cwe) if cwe else mapped_cwe
+        owasp = standards.owasp_list(owasp) if owasp else (standards.owasp_for(cwe) if cwe != mapped_cwe else mapped_owasp)
         clean = {"skill": skill, "title": title, "severity": severity, "location": location, "line": line,
                  "evidence": evidence[:2000], "recommendation": recommendation, "rule": rule,
-                 "confidence": confidence}
+                 "confidence": confidence, "cwe": cwe, "owasp": owasp,
+                 "severity_basis": basis or standards.severity_basis()}
         clean = redact_tree(clean, self.secrets)
         clean["id"] = hashlib.sha256(json.dumps(clean, sort_keys=True).encode()).hexdigest()[:16]
         self.findings.append(clean)
@@ -343,17 +348,15 @@ class Scan:
             meta = extra.get("metadata", {}) or {}
             remediation = meta.get("remediation")
             if not remediation:
-                cwe = meta.get("cwe")
-                cwe = ", ".join(c.split(":")[0] for c in cwe) if isinstance(cwe, list) else str(cwe or "").split(":")[0]
                 refs = [r for r in (meta.get("references") or []) if isinstance(r, str)][:2]
-                remediation = "주변 코드와 실제 입력 흐름을 확인하세요." + (f" 분류: {cwe}." if cwe else "") + (
-                    " 참고: " + " ".join(refs) if refs else "")
+                remediation = "주변 코드와 실제 입력 흐름을 확인하세요." + (" 참고: " + " ".join(refs) if refs else "")
             self.finding(BY_ENGINE["semgrep"], extra.get("message", "코드 보안 패턴 발견").strip()[:500],
                          {"ERROR": "high", "WARNING": "medium", "INFO": "info"}.get(extra.get("severity"), "medium"),
                          (location_of or (lambda v: relative_location(v, source)))(item.get("path", "")),
                          semgrep_lines(item, source), remediation,
                          re.sub(r"^.*?rules\.(?:semgrep\.)?", "", item.get("check_id", "")),
-                         item.get("start", {}).get("line"))
+                         item.get("start", {}).get("line"), cwe=meta.get("cwe"), owasp=meta.get("owasp"),
+                         basis=standards.severity_basis(meta.get("likelihood"), meta.get("impact"), meta.get("confidence")))
 
     def semgrep_html(self, binary, configs, source):
         """Run Semgrep's JavaScript rules on <script> blocks and decoded payloads inside HTML files.
@@ -465,7 +468,9 @@ class Scan:
                 self.finding(BY_ENGINE["trivy"], item.get("Title") or item.get("VulnerabilityID", "의존성 취약점"),
                              item.get("Severity", "MEDIUM").lower() if item.get("Severity", "").lower() in SEVERITIES else "medium", location,
                              f"{item.get('PkgName')} {item.get('InstalledVersion')} → {item.get('FixedVersion') or '수정 버전 미제공'}",
-                             "실제 사용 여부와 영향을 검토하고 수정 버전으로 업데이트하세요.", item.get("VulnerabilityID", ""))
+                             "실제 사용 여부와 영향을 검토하고 수정 버전으로 업데이트하세요.", item.get("VulnerabilityID", ""),
+                             cwe=item.get("CweIDs") or ["CWE-1395"], owasp=["A06:2021 Vulnerable and Outdated Components"],
+                             basis=f"취약 버전 사용 · 공급자 심각도 {item.get('Severity', '미제공')} · 실제 호출 여부는 미확인")
             for item in result.get("Misconfigurations", []) or []:
                 if item.get("Status") == "PASS":
                     continue
@@ -473,7 +478,8 @@ class Scan:
                              item.get("Description", ""), item.get("Resolution", "설정 정책을 검토하세요."), item.get("ID", ""))
             for item in result.get("Secrets", []) or []:
                 self.finding(BY_ENGINE["trivy"], item.get("Title", "비밀정보 패턴"), severity(item.get("Severity")), location,
-                             "탐지 값은 저장하지 않았습니다.", "실제 비밀키이면 폐기·교체하세요.", item.get("RuleID", ""), item.get("StartLine"))
+                             "탐지 값은 저장하지 않았습니다.", "실제 비밀키이면 폐기·교체하세요.", item.get("RuleID", ""), item.get("StartLine"),
+                             cwe=["CWE-798"])
         return "의존성·설정·비밀정보 검사 완료. 런타임 도달 가능성은 별도 확인이 필요합니다."
 
     def zap_api(self, component, operation, params=None, *, other=False):

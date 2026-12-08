@@ -8,7 +8,7 @@ import secrets
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import llm
+from . import llm, llm_log
 from .dev_rules import parse_hosts
 from .discovery import discover
 from .catalog import CATALOG, UPSTREAM_COMMIT
@@ -60,7 +60,7 @@ def merge_settings(body, current):
         if not isinstance(body["llm_enabled"], bool):
             raise ValueError("LLM 활성화 값이 올바르지 않습니다.")
         result["llm_enabled"] = body["llm_enabled"]
-    for key, lower, upper in [("timeout", 10, 300), ("max_tokens", 256, 8192)]:
+    for key, lower, upper in [("timeout", 10, 300), ("max_tokens", 256, 8192), ("upload_retention_days", -1, 365)]:
         if key in body:
             if type(body[key]) is not int or not lower <= body[key] <= upper:
                 raise ValueError(f"{key} 값은 {lower}~{upper} 정수여야 합니다.")
@@ -253,6 +253,12 @@ class Handler(BaseHTTPRequestHandler):
                 job = self.server.manager.get(rest[0])
                 if len(rest) == 2 and rest[1] == "report":
                     return self.reply(200, job, headers={"Content-Disposition": f'attachment; filename="security-report-{job["id"]}.json"'})
+                if len(rest) == 2 and rest[1] == "llm-log":
+                    log = llm_log.load(job["id"])
+                    if not log:
+                        return self.reply(404, {"error": "이 점검에는 LLM 대화 기록이 없습니다."})
+                    self.audit("scan.llm_log", job["id"])
+                    return self.reply(200, log, headers={"Content-Disposition": f'attachment; filename="llm-log-{job["id"]}.json"'})
                 if len(rest) == 1:
                     return self.reply(200, job)
             self.reply(404, {"error": "API를 찾을 수 없습니다."})
@@ -374,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
                 identifier = path.split("/")[3]
                 report = self.server.manager.get(identifier)
                 self.audit("scan.chat", identifier)
-                return self.reply(200, llm.chat(load_settings(), report, body))
+                return self.reply(200, llm.chat(load_settings(), report, body, actor=self.user.get("username")))
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 identifier = path.split("/")[3]
                 self.audit("scan.cancel", identifier)

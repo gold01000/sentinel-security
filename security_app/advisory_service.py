@@ -167,14 +167,27 @@ def update(identifier, body):
             item["done"] = bool(done)
     if "confirmed" in body:
         record["confirmed"] = bool(body["confirmed"])
+        if record["confirmed"] and not judgeable(record):
+            raise ValueError(NO_PRODUCTS)
     record["warnings"] = adv.check_consistency(record)
     return save(record)
+
+
+NO_PRODUCTS = ("판정할 제품이 없습니다. 추출 결과에 제품과 영향 버전을 추가하거나, 제품을 지정한 뒤 확인하세요. "
+               "제품이 없으면 판정 결과가 '해당 0건'으로 나와 영향이 없는 것처럼 보입니다.")
+
+
+def judgeable(record):
+    """True when at least one product names a known product key."""
+    return any(p.get("key") for p in record.get("products") or [])
 
 
 def assess(identifier, collect=True):
     record = load(identifier)
     if not record.get("confirmed"):
         raise ValueError("추출 결과를 확인하고 [확인 완료]를 저장한 뒤 판정하세요.")
+    if not judgeable(record):
+        raise ValueError(NO_PRODUCTS)
     inventory = assets.collect() if collect else assets.load()
     results = adv.assess(record, inventory["assets"])
     previous = {adv.result_key(r): r["status"] for r in ((record.get("assessment") or {}).get("results") or [])}

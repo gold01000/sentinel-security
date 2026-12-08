@@ -16,6 +16,13 @@ async function advisoryOpen() {
   } catch (e) { toast(e.message, true); }
 }
 
+// Windows PowerShell 5.1 writes UTF-16 when output is redirected with '>'; decode by byte-order mark.
+async function readInventory(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const encoding = bytes[0] === 0xFF && bytes[1] === 0xFE ? 'utf-16le' : bytes[0] === 0xFE && bytes[1] === 0xFF ? 'utf-16be' : 'utf-8';
+  return new TextDecoder(encoding).decode(bytes);
+}
+
 function productOptions(selected) {
   const keys = Object.keys(adv.products);
   if (selected && !keys.includes(selected)) keys.unshift(selected);
@@ -42,7 +49,7 @@ function renderAssets() {
   $('asset-summary').textContent = `이 서버 ${auto}개 · 가져온 서버 ${(data.imports || []).length}대 ${imported}개 · 수동 등록 ${list.length - auto - imported}개` + (data.collected_at ? ` · 마지막 수집 ${new Date(data.collected_at).toLocaleString('ko-KR')}` : ' · 아직 수집하지 않음');
   $('asset-notes').innerHTML = (data.collect_notes || []).map((n) => `<p>${escapeHTML(n)}</p>`).join('');
   $('asset-imports').innerHTML = (data.imports || []).length ? '<h3 class="adv-imports-title">가져온 서버</h3>' + data.imports.map((x) =>
-    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && x.manager + ' 패키지 ' + x.packages + '개', '대상 제품 ' + x.matched + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small></div><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div>`).join('') : '';
+    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && (x.manager === 'windows' ? 'Windows 항목 ' : x.manager + ' 패키지 ') + x.packages + '개', '대상 제품 ' + x.matched + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small></div><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div>`).join('') : '';
   $('asset-table').innerHTML = list.length ? `<table class="result-table adv-table adv-assets"><thead><tr><th>제품 · 위치</th><th>버전</th><th></th></tr></thead><tbody>` + list.map((a) =>
     `<tr><td class="adv-wrap"><strong>${escapeHTML(adv.products[a.key] || a.key)}</strong>${a.name && a.name !== (adv.products[a.key] || a.key) ? ` · ${escapeHTML(a.name)}` : ''}<small>${escapeHTML(a.location)}</small></td><td class="adv-wrap">${escapeHTML(a.version)}${a.distro ? '<small>배포판 패키지</small>' : ''}</td><td>${a.source === 'manual' ? `<button class="icon-button adv-x" data-min-role="operator" data-asset-delete="${escapeHTML(a.id)}" aria-label="자산 삭제" title="삭제">×</button>` : ''}</td></tr>`).join('') + '</tbody></table>' : '<p class="folder-empty">자산이 없습니다. 수집하거나 직접 등록하세요.</p>';
 }
@@ -88,6 +95,7 @@ function renderAdvDetail() {
   <div class="adv-buttons"><button class="button secondary" data-min-role="operator" id="adv-add-product">+ 제품 추가</button><label class="checkbox-line"><input type="checkbox" id="adv-confirmed"${a.confirmed ? ' checked' : ''}><span>원문과 대조해 확인했습니다</span></label><button class="button primary" data-min-role="operator" id="adv-save">저장</button></div></section>`;
   const judgeHTML = `<section class="adv-section"><div class="adv-section-head"><span class="section-number">04</span><h2>판정과 조치</h2>${s ? `<span class="subtle-label">${escapeHTML(new Date(a.assessment.assessed_at).toLocaleString('ko-KR'))}</span>` : ''}</div>
   <div class="adv-buttons"><button class="button primary" data-min-role="operator" id="adv-assess"${a.confirmed ? '' : ' disabled'}>이 서버·Docker 다시 수집 후 판정</button><button class="button secondary" data-min-role="operator" id="adv-assess-only"${a.confirmed ? '' : ' disabled'}>등록 자산으로만 판정</button></div>
+  ${!(a.products || []).some((p) => p.key) ? '<p class="result-warning">판정할 제품이 없습니다. 위 추출 결과에 제품과 영향 버전을 추가하세요. 이 상태의 판정 결과(해당 0건)는 영향이 없다는 뜻이 아닙니다.</p>' : ''}
   ${s ? `<div class="adv-summary"><span class="badge high">해당 ${s.affected}</span><span class="badge medium">확인 필요 ${s.review}</span><span class="badge ready">패치됨 ${s.patched}</span><span class="badge info">해당 없음 ${s.not_affected}</span><span>미조치 <strong>${s.open}</strong> · 조치 완료·예외 ${s.done}</span></div>${resultRows(a)}` : `<p class="field-hint">${a.confirmed ? '판정을 실행하세요.' : '추출 결과를 확인한 뒤 판정할 수 있습니다.'}</p>`}
   ${a.assessment && (a.assessment.collect_notes || []).length ? `<div class="result-warning">${a.assessment.collect_notes.map(escapeHTML).join('<br>')}</div>` : ''}</section>`;
   box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▤</div><div><h3>${escapeHTML(a.title)}</h3><p>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves.length}개 · ${escapeHTML(a.source_name || '')}</p></div><div class="result-actions"><a class="button secondary" href="/api/advisories/${encodeURIComponent(a.id)}/report.csv">이행 현황 CSV</a><button class="button danger" data-min-role="admin" id="adv-delete">삭제</button></div></div>
@@ -163,9 +171,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (f.size > 8 * 1024 * 1024) return toast('패키지 목록 파일은 최대 8 MB입니다.', true);
     $('inv-status').textContent = `${f.name} 읽는 중…`;
     try {
-      adv.assets = await api('/api/assets/inventory', {name: f.name, host: $('inv-host').value.trim(), text: await f.text()});
+      adv.assets = await api('/api/assets/inventory', {name: f.name, host: $('inv-host').value.trim(), text: await readInventory(f)});
       const last = (adv.assets.imports || []).reduce((a, b) => (!a || b.imported_at > a.imported_at ? b : a), null);
-      $('inv-status').textContent = last ? `${last.host}: 패키지 ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '') : '';
+      $('inv-status').textContent = last ? `${last.host}: ${last.manager === 'windows' ? '항목' : '패키지'} ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '') : '';
       $('inv-host').value = ''; renderAssets(); toast('패키지 목록을 가져왔습니다. 권고문에서 [등록 자산으로만 판정]을 누르세요.');
     } catch (err) { $('inv-status').textContent = 'TXT, 최대 8 MB'; throw err; }
   }));

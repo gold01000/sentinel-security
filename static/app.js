@@ -215,7 +215,7 @@ function updateConnection() {
 }
 
 function fillSettings() {
-  const mapping = {'setting-base-url':'base_url','setting-model':'model','setting-source-path':'source_path','setting-site-url':'site_url','setting-target-name':'target_name','setting-approved-hosts':'approved_hosts','setting-timeout':'timeout','setting-max-tokens':'max_tokens'};
+  const mapping = {'setting-base-url':'base_url','setting-model':'model','setting-source-path':'source_path','setting-site-url':'site_url','setting-target-name':'target_name','setting-approved-hosts':'approved_hosts','setting-timeout':'timeout','setting-max-tokens':'max_tokens','setting-upload-retention':'upload_retention_days'};
   for (const [id,key] of Object.entries(mapping)) $(id).value = state.settings[key] ?? '';
   $('setting-api-key').value = '';
   $('clear-api-key').checked = false;
@@ -228,7 +228,8 @@ function settingsPayload() {
   return {base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
     model:$('setting-model').value.trim(), llm_enabled:$('setting-llm-enabled').checked, timeout:Number($('setting-timeout').value),
     max_tokens:Number($('setting-max-tokens').value), target_name:$('setting-target-name').value.trim(),
-    source_path:$('setting-source-path').value.trim(), site_url:$('setting-site-url').value.trim(), approved_hosts:$('setting-approved-hosts').value.trim()};
+    source_path:$('setting-source-path').value.trim(), site_url:$('setting-site-url').value.trim(), approved_hosts:$('setting-approved-hosts').value.trim(),
+    upload_retention_days:Number($('setting-upload-retention').value)};
 }
 
 function renderEngines() {
@@ -380,9 +381,9 @@ function renderHistory() {
 function formatTime(value) { return new Date(value).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
 async function refreshHistory() { state.jobs = await api('/api/jobs'); renderHistory(); }
 
-const reviewClasses = {confirmed:'review-confirmed', needs_validation:'review-needs', rejected:'review-rejected', error:'review-error'};
+const reviewClasses = {confirmed:'review-confirmed', likely:'review-likely', needs_validation:'review-needs', rejected:'review-rejected', note:'review-note', error:'review-error'};
 function reviewBadge(f) {
-  if (!f.review) return '검토 후보';
+  if (!f.review) return '<span class="subtle-label" title="LLM 건별 판정을 받지 않은 검토 후보입니다.">판정 없음</span>';
   const r = f.review;
   const tip = [r.reason, r.missing_fact ? '확인할 사실: ' + r.missing_fact : ''].filter(Boolean).join(' / ');
   return `<span class="review-badge ${reviewClasses[r.verdict]||'review-error'}" title="${escapeHTML(tip)}">LLM ${escapeHTML(r.label)}${r.severity ? ' · ' + escapeHTML(severityLabels[r.severity]||r.severity) : ''}</span>`;
@@ -392,8 +393,23 @@ function reviewSummary(job) {
   if (!r || r.status === 'running') return r ? '<span>LLM 판정 진행 중</span>' : '';
   if (r.status === 'failed' && r.error) return `<span>LLM 판정 실패: ${escapeHTML(r.error)}</span>`;
   const c = r.counts || {};
-  const extra = [r.skipped ? `한도 초과 미판정 ${r.skipped}건` : '', r.failed ? `응답 오류 ${r.failed}건` : '', r.no_context ? `코드 없음 ${r.no_context}건` : ''].filter(Boolean).join(' · ');
-  return `<span title="LLM 판정은 참고 의견이며 스캐너 심각도를 바꾸지 않습니다.">LLM 판정 ${r.reviewed||0}/${r.eligible||0}건: 확인됨 ${c.confirmed||0} · 추가 확인 필요 ${c.needs_validation||0} · 오탐 추정 ${c.rejected||0}${extra ? ' (' + escapeHTML(extra) + ')' : ''}</span>`;
+  const names = {confirmed:'확정', likely:'유력', needs_validation:'정보 부족', rejected:'취약점 아님', note:'참고'};
+  const verdicts = Object.entries(names).filter(([k]) => k in c).map(([k,n]) => `${n} ${c[k]||0}`).join(' · ');
+  const cov = r.coverage;
+  let gap = '';
+  if (cov && cov.unreviewed) {
+    const why = cov.reasons || {};
+    const parts = [...Object.entries(why.not_reviewable||{}).map(([n,v]) => `${n} ${v}`),
+      why.no_line ? `행 번호 없음 ${why.no_line}` : '', why.info ? `정보 등급 ${why.info}` : '', why.over_limit ? `한도 초과 ${why.over_limit}` : '',
+      why.no_context ? `코드 없음 ${why.no_context}` : '', why.failed ? `응답 오류 ${why.failed}` : ''].filter(Boolean).join(' · ');
+    gap = `<span class="review-gap" title="${escapeHTML('판정하지 못한 사유: ' + parts)}">판정 없음 ${cov.unreviewed}건 (${escapeHTML(parts)})</span>`;
+  }
+  const head = cov ? `LLM 판정 ${cov.reviewed}/${cov.total}건` : `LLM 판정 ${r.reviewed||0}/${r.eligible||0}건`;
+  return `<span title="LLM 판정은 참고 의견이며 스캐너 심각도를 바꾸지 않습니다.">${head}${verdicts ? ': ' + escapeHTML(verdicts) : ''}</span>${gap}`;
+}
+function standardsLine(f) {
+  const tags = [...(f.cwe||[]), ...(f.owasp||[]).map((o) => o.split(' ')[0])];
+  return tags.length ? tags.join(' · ') : '매핑 불확실';
 }
 
 // 개발 보안수칙 6개 항목. 항목을 누르면 해당 발견만 보인다
@@ -414,6 +430,7 @@ function renderResults() {
   window.chatSync?.(job);  // results still render if chat.js is unavailable
   $('cancel-scan').classList.toggle('hidden', !job || !ACTIVE.has(job.status));
   $('download-report').classList.toggle('hidden', !job);
+  $('download-llm-log').classList.toggle('hidden', !job || !job.llm || ['disabled','pending'].includes(job.llm.status));
   $('result-count').classList.toggle('hidden', !job);
   $('summary-findings').textContent = job ? String(job.findings.length) : '—';
   updateStartButton();
@@ -424,6 +441,7 @@ function renderResults() {
   const searchFocused = document.activeElement?.id === 'result-search';
   const searchSelection = searchFocused ? document.activeElement.selectionStart : null;
   $('download-report').href = `/api/jobs/${encodeURIComponent(job.id)}/report`;
+  $('download-llm-log').href = `/api/jobs/${encodeURIComponent(job.id)}/llm-log`;
   $('result-count').textContent = String(job.findings.length);
   const counts = {all:job.findings.length};
   Object.keys(severityLabels).forEach((s) => counts[s] = job.findings.filter((f) => f.severity === s).length);
@@ -431,7 +449,7 @@ function renderResults() {
   const symbols = {completed:'✓',skipped:'—',not_applicable:'—',failed:'!',partial:'!',running:'◌',cancelled:'×'};
   const chips = job.checks.map((c) => `<span class="check-chip ${escapeHTML(c.status)}" tabindex="0" title="${escapeHTML(c.message || '실행 중')}"><span class="check-symbol">${symbols[c.status]||'·'}</span>${escapeHTML(c.name)} · ${escapeHTML(statusLabels[c.status]||c.status)}</span>`).join('');
   const incomplete = job.checks.filter((c) => ['skipped','failed','partial','cancelled'].includes(c.status));
-  const rows = findings.slice(0,200).map((f) => `<tr><td><span class="badge ${escapeHTML(f.severity)}">${escapeHTML(severityLabels[f.severity]||f.severity)}</span></td><td><button class="finding-link" data-finding="${escapeHTML(f.id)}">${escapeHTML(f.title)}</button><small>${escapeHTML(state.skills.find((s)=>s.id===f.skill)?.name||f.skill)}</small></td><td class="result-location" title="${escapeHTML(f.location)}">${escapeHTML(f.location)}${f.line?':'+f.line:''}</td><td>${reviewBadge(f)} <button class="text-button" data-finding="${escapeHTML(f.id)}" aria-label="${escapeHTML(f.title)} 상세 보기">↗</button></td></tr>`).join('');
+  const rows = findings.slice(0,200).map((f) => `<tr><td><span class="badge ${escapeHTML(f.severity)}">${escapeHTML(severityLabels[f.severity]||f.severity)}</span></td><td><button class="finding-link" data-finding="${escapeHTML(f.id)}">${escapeHTML(f.title)}</button><small>${escapeHTML(state.skills.find((s)=>s.id===f.skill)?.name||f.skill)} · ${escapeHTML(standardsLine(f))}</small></td><td class="result-location" title="${escapeHTML(f.location)}">${escapeHTML(f.location)}${f.line?':'+f.line:''}</td><td>${reviewBadge(f)} <button class="text-button" data-finding="${escapeHTML(f.id)}" aria-label="${escapeHTML(f.title)} 상세 보기">↗</button></td></tr>`).join('');
   let llmBlock = '';
   if (job.llm.status === 'completed') llmBlock = `<div class="llm-report"><div class="llm-report-header">✧ LLM 검토 의견 <span class="badge builtin">${escapeHTML(job.llm.profile_name||'안내서 점검')}</span><span class="badge builtin">${escapeHTML(job.llm.model)}</span></div><div class="llm-report-text">${markdownToHTML(job.llm.text)}</div><p class="llm-report-note">보안점검 안내서 프로필로 마스킹한 발견 ${job.llm.findings_sent}건을 검토했습니다. 실제 검증 결과와 함께 확인하세요.</p></div>`;
   else if (job.llm.status==='failed') llmBlock = `<div class="llm-report"><div class="llm-report-header">LLM 분석 실패</div><p class="llm-report-text">${markdownToHTML(job.llm.text)}</p><p class="llm-report-note">스캐너 결과는 보존되었습니다. Open WebUI 설정을 확인하세요.</p></div>`;
@@ -495,7 +513,7 @@ function renderResults() {
     }
     return;
   }
-  $('result-content').innerHTML = `<div class="job-banner"><span class="job-status-icon ${escapeHTML(job.status)}">${ACTIVE.has(job.status)?'<span class="spinner"></span>':['partial','failed'].includes(job.status)?'!':'✓'}</span><div><h3>${escapeHTML(job.message)}</h3><p>${escapeHTML(job.target)} · ${escapeHTML(formatTime(job.created_at))}</p></div><span class="badge ${ACTIVE.has(job.status)?'low':job.status==='completed'?'ready':'missing'}">${escapeHTML(statusLabels[job.status]||job.status)}</span></div><div class="check-grid">${chips||'<span class="check-chip">점검을 준비하고 있습니다.</span>'}</div><div class="result-stats"><span>검사 파일 ${job.stats.files_scanned||0}개</span><span>내장 HTTP 요청 ${job.stats.requests||0}회</span><span>발견 ${job.findings.length}건</span><span>미완료 항목 ${incomplete.length}개</span>${reviewSummary(job)}</div>${incomplete.length?`<div class="result-warning">${incomplete.map((c)=>`${escapeHTML(c.name)}: ${escapeHTML(c.message)}`).join('<br>')}</div>`:''}${job.warnings.length?`<div class="result-warning">${job.warnings.map(escapeHTML).join('<br>')}</div>`:''}${policySummary(job)}<div class="result-toolbar"><div class="severity-filters">${Object.entries({all:'전체',...severityLabels}).map(([s,name])=>`<button class="severity-filter ${state.severity===s?'selected':''}" data-severity="${s}">${name} ${counts[s]||0}</button>`).join('')}</div><input id="result-search" aria-label="발견 항목 검색" placeholder="발견 항목 또는 경로 검색" value="${escapeHTML(state.search)}"></div><div class="result-table-wrap">${rows?`<table class="result-table"><thead><tr><th>심각도</th><th>발견 항목</th><th>위치</th><th>검증 상태</th></tr></thead><tbody>${rows}</tbody></table>`:`<div class="table-empty">${ACTIVE.has(job.status)?'점검 결과를 수집하고 있습니다.':state.search||state.policy||state.severity!=='all'?'검색 조건에 맞는 발견 항목이 없습니다.':'설정된 검사에서 발견 항목이 없습니다. 검사 범위와 미검사 항목을 확인하세요.'}</div>`}</div>${findings.length>200?'<div class="table-empty">화면에는 200건만 표시합니다. 전체 결과는 JSON으로 내보내세요.</div>':''}`;
+  $('result-content').innerHTML = `<div class="job-banner"><span class="job-status-icon ${escapeHTML(job.status)}">${ACTIVE.has(job.status)?'<span class="spinner"></span>':['partial','failed'].includes(job.status)?'!':'✓'}</span><div><h3>${escapeHTML(job.message)}</h3><p>${escapeHTML(job.target)} · ${escapeHTML(formatTime(job.created_at))}</p></div><span class="badge ${ACTIVE.has(job.status)?'low':job.status==='completed'?'ready':'missing'}">${escapeHTML(statusLabels[job.status]||job.status)}</span></div><div class="check-grid">${chips||'<span class="check-chip">점검을 준비하고 있습니다.</span>'}</div><div class="result-stats"><span>검사 파일 ${job.stats.files_scanned||0}개</span><span>내장 HTTP 요청 ${job.stats.requests||0}회</span><span>발견 ${job.findings.length}건</span><span>미완료 항목 ${incomplete.length}개</span>${reviewSummary(job)}${job.source_deleted_at?'<span title="업로드 소스 보관 설정에 따라 점검 후 삭제했습니다.">업로드 소스 삭제됨</span>':''}</div>${incomplete.length?`<div class="result-warning">${incomplete.map((c)=>`${escapeHTML(c.name)}: ${escapeHTML(c.message)}`).join('<br>')}</div>`:''}${job.warnings.length?`<div class="result-warning">${job.warnings.map(escapeHTML).join('<br>')}</div>`:''}${policySummary(job)}<div class="result-toolbar"><div class="severity-filters">${Object.entries({all:'전체',...severityLabels}).map(([s,name])=>`<button class="severity-filter ${state.severity===s?'selected':''}" data-severity="${s}">${name} ${counts[s]||0}</button>`).join('')}</div><input id="result-search" aria-label="발견 항목 검색" placeholder="발견 항목 또는 경로 검색" value="${escapeHTML(state.search)}"></div><div class="result-table-wrap">${rows?`<table class="result-table"><thead><tr><th>심각도</th><th>발견 항목</th><th>위치</th><th>검증 상태</th></tr></thead><tbody>${rows}</tbody></table>`:`<div class="table-empty">${ACTIVE.has(job.status)?'점검 결과를 수집하고 있습니다.':state.search||state.policy||state.severity!=='all'?'검색 조건에 맞는 발견 항목이 없습니다.':'설정된 검사에서 발견 항목이 없습니다. 검사 범위와 미검사 항목을 확인하세요.'}</div>`}</div>${findings.length>200?'<div class="table-empty">화면에는 200건만 표시합니다. 전체 결과는 JSON으로 내보내세요.</div>':''}`;
   if (searchFocused) { $('result-search').focus(); if (searchSelection!==null) $('result-search').setSelectionRange(searchSelection,searchSelection); }
 }
 
@@ -505,7 +523,7 @@ function showFinding(id) {
   $('finding-title').textContent = finding.title;
   $('ask-finding').dataset.ask = finding.id;
   const skill = state.skills.find((s)=>s.id===finding.skill);
-  $('finding-body').innerHTML = `<div class="finding-meta"><span class="badge ${escapeHTML(finding.severity)}">${escapeHTML(severityLabels[finding.severity])}</span><span class="subtle-label">검토 후보 · 실제 영향 확인 필요</span>${finding.review ? reviewBadge(finding) : ''}</div><div class="finding-section"><h3>발견 위치</h3><pre>${escapeHTML(finding.location)}${finding.line?':'+finding.line:''}</pre></div><div class="finding-section"><h3>근거 · 민감정보 마스킹</h3><pre>${escapeHTML(finding.evidence||'추가 근거를 확인하세요.')}</pre></div><div class="finding-section"><h3>수정·검증 방향</h3><p>${escapeHTML(finding.recommendation)}</p></div>${finding.review ? `<div class="finding-section review-section"><h3>LLM 판정 (참고 의견 · ${escapeHTML(finding.review.model||'')})</h3><p><strong>${escapeHTML(finding.review.label)}</strong>${finding.review.severity ? ' · 모델 판단 심각도 ' + escapeHTML(severityLabels[finding.review.severity]||finding.review.severity) : ''}</p>${finding.review.reason ? `<p>${escapeHTML(finding.review.reason)}</p>` : ''}${finding.review.missing_fact ? `<p><strong>확인할 사실:</strong> ${escapeHTML(finding.review.missing_fact)}</p>` : ''}${finding.review.fix ? `<p><strong>최소 수정 방향:</strong> ${escapeHTML(finding.review.fix)}</p>` : ''}<p class="subtle-label">주변 코드 ±25줄(마스킹)만 보고 낸 판정입니다. 스캐너 심각도는 바꾸지 않으며, 오탐 추정도 사람이 확인한 뒤 제외하세요.</p></div>` : ''}<div class="finding-section"><h3>적용 스킬</h3><a href="${escapeHTML(skill?.url||'#')}" target="_blank" rel="noopener noreferrer">${escapeHTML(finding.skill)} ↗</a></div>`;
+  $('finding-body').innerHTML = `<div class="finding-meta"><span class="badge ${escapeHTML(finding.severity)}">${escapeHTML(severityLabels[finding.severity])}</span><span class="subtle-label">검토 후보 · 실제 영향 확인 필요</span>${finding.review ? reviewBadge(finding) : ''}</div><div class="finding-section"><h3>발견 위치</h3><pre>${escapeHTML(finding.location)}${finding.line?':'+finding.line:''}</pre></div><div class="finding-section"><h3>근거 · 민감정보 마스킹</h3><pre>${escapeHTML(finding.evidence||'추가 근거를 확인하세요.')}</pre></div><div class="finding-section"><h3>수정·검증 방향</h3><p>${escapeHTML(finding.recommendation)}</p></div><div class="finding-section"><h3>표준 매핑 · 심각도 근거</h3><p>${escapeHTML([...(finding.cwe||[]), ...(finding.owasp||[])].join(' · ') || '매핑 불확실 (근거가 있는 CWE·OWASP 분류가 없습니다)')}</p><p class="subtle-label">${escapeHTML(finding.severity_basis||'심각도 근거 미기록')}</p></div>${finding.review ? `<div class="finding-section review-section"><h3>LLM 판정 (참고 의견 · ${escapeHTML(finding.review.model||'')})</h3><p><strong>${escapeHTML(finding.review.label)}</strong>${finding.review.severity ? ' · 모델 판단 심각도 ' + escapeHTML(severityLabels[finding.review.severity]||finding.review.severity) : ''}</p>${finding.review.reason ? `<p>${escapeHTML(finding.review.reason)}</p>` : ''}${finding.review.missing_fact ? `<p><strong>확인할 사실:</strong> ${escapeHTML(finding.review.missing_fact)}</p>` : ''}${finding.review.severity_basis ? `<p><strong>심각도 근거:</strong> ${escapeHTML(finding.review.severity_basis)}</p>` : ''}${finding.review.cwe?.length ? `<p><strong>모델 CWE:</strong> ${escapeHTML(finding.review.cwe.join(', '))}</p>` : ''}${finding.review.fix ? `<p><strong>최소 수정 방향:</strong> ${escapeHTML(finding.review.fix)}</p>` : ''}<p class="subtle-label">주변 코드 ±25줄(마스킹)만 보고 낸 판정입니다. 스캐너 심각도는 바꾸지 않으며, '취약점 아님'도 사람이 확인한 뒤 제외하세요.</p></div>` : ''}<div class="finding-section"><h3>적용 스킬</h3><a href="${escapeHTML(skill?.url||'#')}" target="_blank" rel="noopener noreferrer">${escapeHTML(finding.skill)} ↗</a></div>`;
   $('finding-dialog').showModal();
 }
 

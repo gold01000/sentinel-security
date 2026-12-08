@@ -4,6 +4,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 TEST_ROOT = tempfile.TemporaryDirectory(prefix="sentinel-adv-test-")
 atexit.register(TEST_ROOT.cleanup)
@@ -333,6 +334,84 @@ httpd-2.4.62-1.el9.x86_64
 bash-5.1.8-9.el9.x86_64
 """
 
+WINDOWS = ("\ufeff# host: WIN-APP01\n# os: Microsoft Windows Server 2022 Standard 10.0.20348\n# manager: windows\n"
+           "app\tGit\t2.44.0\tThe Git Development Community\n"
+           "app\tPython 3.12.1 (64-bit)\t3.12.1150.0\tPython Software Foundation\n"
+           "app\tPython 3.12.1 Core Interpreter (64-bit)\t3.12.1150.0\tPython Software Foundation\n"
+           "app\tPostgreSQL 16 \t16.2-1\tPostgreSQL Global Development Group\n"
+           "app\tApache Tomcat 9.0 Tomcat9 (remove only)\t9.0.85\tThe Apache Software Foundation\n"
+           "app\tGitHub Desktop\t3.3.0\tGitHub, Inc.\n"
+           "app\tMicrosoft Edge\t120.0\tMicrosoft\n"
+           "dll\tC:\\Program Files\\Acme Viewer\\bin\\libssl-3-x64.dll\t3.5.2\n"
+           "dll\tC:\\Program Files\\Acme Viewer\\bin\\libcrypto-3-x64.dll\t3.5.2\n"
+           "dll\tC:\\Program Files (x86)\\Old Tool\\ssleay32.dll\t1.0.2.26\n"
+           "dll\tC:\\Program Files\\Foo\\libsslhelper.dll\t1.0\n"
+           "ssh\tOpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2\tC:\\Windows\\System32\\OpenSSH\\ssh.exe\tRunning\n"
+           "garbage line\n")
+
+NVIDIA = (pathlib.Path(__file__).with_name("nvidia_advisory.txt")).read_text(encoding="utf-8")
+
+
+def gpu_asset(key, version, name="", host=""):
+    return {"id": f"{key}-{version}-{name}", "key": key, "version": version, "name": "GPU", "location": name or "-",
+            "source": "import" if host else "local", "detail": {"gpu": name, "gpu_line": adv.gpu_line(name), "host": host}}
+
+
+class NvidiaTests(unittest.TestCase):
+    def test_parse_sections_branches_and_labels(self):
+        r = adv.parse_advisory(NVIDIA, "nvidia.pdf")
+        self.assertNotIn("홍길동", r["text"])  # downloader stamp removed
+        self.assertNotIn("ncti-", r["text"])
+        self.assertEqual([p["key"] for p in r["products"]], ["nvidia-driver-linux", "nvidia-driver-windows", "nvidia-vgpu"])
+        linux, windows, _ = r["products"]
+        self.assertEqual(len(linux["cves"]), 3)
+        self.assertEqual(windows["cves"], ["CVE-2026-47500"])
+        self.assertEqual(linux["rows"][0], {"label": "GeForce, RTX/Quadro/NVS, Tesla",
+                                            "affected": "580 이상 580.178.04 미만", "fixed": "580.178.04"})
+        self.assertEqual([(x["label"], x["fixed"]) for x in windows["rows"]][3:6],
+                         [("RTX/Quadro/NVS", "582.78"), ("Tesla", "596.86"), ("RTX/Quadro/NVS, Tesla", "596.86")])
+        self.assertEqual(r["warnings"], [])
+        self.assertTrue(r["references"][0]["url"].endswith("searchCnd&searchWrd"))  # wrapped URL joined
+
+    def test_version_cells(self):
+        self.assertEqual(adv.version_cell("R580 580.178.04 미만"), "580 이상 580.178.04 미만")
+        self.assertEqual(adv.version_cell("19.5 (580.159.03) 이하"), "580.159.03 이하")
+        self.assertEqual(adv.version_cell("19.6 (580.178.04)"), "580.178.04")
+        self.assertEqual(adv.version_cell("3.5.0 이상 3.5.9 이하"), "3.5.0 이상 3.5.9 이하")
+        self.assertEqual((adv.gpu_line("NVIDIA GeForce RTX 4090"), adv.gpu_line("NVIDIA RTX A6000"),
+                          adv.gpu_line("NVIDIA A100-SXM4-80GB"), adv.gpu_line("NVIDIA GB10")), ("geforce", "rtx", "tesla", "tesla"))
+
+    def test_assess(self):
+        r = adv.parse_advisory(NVIDIA, "nvidia.pdf")
+        cases = [gpu_asset("nvidia-driver-linux", "580.173.02", "NVIDIA GB10"),
+                 gpu_asset("nvidia-driver-linux", "580.178.04"), gpu_asset("nvidia-driver-linux", "590.10"),
+                 gpu_asset("nvidia-driver-windows", "581.15", "NVIDIA GeForce RTX 4090", host="win1"),
+                 gpu_asset("nvidia-driver-windows", "583.10", "NVIDIA GeForce RTX 4090"),
+                 gpu_asset("nvidia-driver-windows", "583.10", "NVIDIA A100"),
+                 gpu_asset("nvidia-driver-windows", "583.10"),
+                 gpu_asset("nvidia-driver-windows", "597.00", "NVIDIA RTX A6000")]
+        got = {(x["asset_id"]): x for x in adv.assess(r, cases)}
+        status = {k: v["status"] for k, v in got.items()}
+        self.assertEqual(status["nvidia-driver-linux-580.173.02-NVIDIA GB10"], "affected")
+        self.assertEqual(status["nvidia-driver-linux-580.178.04-"], "patched")
+        self.assertEqual(status["nvidia-driver-linux-590.10-"], "review")  # branch not in the table
+        self.assertEqual(status["nvidia-driver-windows-581.15-NVIDIA GeForce RTX 4090"], "affected")
+        self.assertEqual(status["nvidia-driver-windows-583.10-NVIDIA GeForce RTX 4090"], "patched")
+        self.assertEqual(status["nvidia-driver-windows-583.10-NVIDIA A100"], "affected")  # Tesla R580 fix is 596.86
+        unknown = got["nvidia-driver-windows-583.10-"]
+        self.assertEqual((unknown["status"], unknown["target"]), ("review", "582.78, 596.86"))
+        self.assertEqual(status["nvidia-driver-windows-597.00-NVIDIA RTX A6000"], "patched")
+        self.assertEqual(status["review-only-nvidia-vgpu"], "review")
+        plan = got["nvidia-driver-windows-581.15-NVIDIA GeForce RTX 4090"]["plan"]
+        self.assertTrue(plan[0].startswith("[win1] NVIDIA 드라이버") and "582.78" in plan[0])
+        self.assertTrue(any("재부팅" in s for s in got["nvidia-driver-linux-580.173.02-NVIDIA GB10"]["plan"]))
+
+    def test_confirm_requires_products(self):
+        record = svc.create({"name": "empty.txt", "text": "제목\n[ 2026.12.08 ]\n본문만 있는 권고문입니다. CVE-2026-1 영향 없음 설명"})
+        with self.assertRaises(ValueError):
+            svc.update(record["id"], {"confirmed": True})
+        svc.delete(record["id"])
+
 
 class InventoryTests(unittest.TestCase):
     @classmethod
@@ -369,6 +448,72 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(any((a.get("detail") or {}).get("host") == "web01" for a in data["assets"]))
         with self.assertRaises(ValueError):
             assets.delete_import("web01")
+
+    def test_windows_inventory(self):
+        self.assertEqual(assets.windows_version("1.1.1.23", openssl=True), "1.1.1w")
+        self.assertEqual(assets.windows_version("3.0.13.0", openssl=True), "3.0.13")
+        self.assertEqual(assets.windows_version("16.2-1"), "16.2")
+        data = assets.import_inventory(WINDOWS, "", "packages-WIN-APP01.txt")
+        mine = {(a["key"], a["version"]): a for a in data["assets"] if (a.get("detail") or {}).get("host") == "WIN-APP01"}
+        self.assertEqual(set(mine), {("git", "2.44.0"), ("python", "3.12.1"), ("postgresql", "16.2"), ("tomcat", "9.0.85"),
+                                     ("openssl", "3.5.2"), ("openssl", "1.0.2z"), ("openssh", "9.5p1")})
+        dll = mine[("openssl", "3.5.2")]
+        self.assertEqual((dll["detail"]["program"], dll["distro"]), ("Acme Viewer", False))
+        self.assertIn("Acme Viewer에 포함된 OpenSSL", dll["location"])
+        self.assertEqual(mine[("openssl", "1.0.2z")]["detail"]["program"], "Old Tool")
+        ssh = mine[("openssh", "9.5p1")]
+        self.assertTrue(ssh["detail"]["inbox"] and ssh["distro"])
+        summary = next(x for x in data["imports"] if x["host"] == "WIN-APP01")
+        self.assertEqual((summary["manager"], summary["matched"], summary["ignored"]), ("windows", 7, 1))
+        self.assertIn("Windows Server 2022", summary["os"])
+        ids = {a["id"] for a in mine.values()}
+        again = assets.import_inventory(WINDOWS, "WIN-APP01")
+        self.assertEqual({a["id"] for a in again["assets"] if (a.get("detail") or {}).get("host") == "WIN-APP01"}, ids)
+
+        r = adv.parse_advisory(OPENSSL, "openssl.pdf")
+        results = {x["version"]: x for x in adv.assess(r, assets.load()["assets"]) if x["location"].startswith("WIN-APP01")}
+        bundled = results["3.5.2"]
+        self.assertEqual(bundled["status"], "affected")
+        self.assertTrue(any("Acme Viewer" in s and "3.5.10" in s for s in bundled["plan"]))
+        self.assertTrue(any("VersionInfo.ProductVersion" in s for s in bundled["plan"]))
+        self.assertFalse(any("apt-get" in s or "dnf" in s for s in bundled["plan"]))
+        self.assertEqual(results["1.0.2z"]["status"], "affected")  # FileVersion 1.0.2.26 = 1.0.2z, below 1.0.2zt
+        assets.delete_import("WIN-APP01")
+
+    def test_nvidia_inventory(self):
+        self.assertEqual(assets.nvidia_windows_version("32.0.15.8278"), "582.78")
+        self.assertEqual(assets.nvidia_windows_version("31.0.15.5222"), "552.22")
+        linux = ("# host: gpu01\n# manager: dpkg\n# gpu: NVIDIA H100 80GB HBM3, 580.173.02\n"
+                 "nvidia-driver-580-open\t580.173.02-0ubuntu0.24.04.1\tii \n"
+                 "libnvidia-compute-580\t580.173.02-0ubuntu0.24.04.1\tii \n")
+        data = assets.import_inventory(linux, "")
+        gpu = [a for a in data["assets"] if a["key"] == "nvidia-driver-linux" and a["detail"].get("host") == "gpu01"]
+        self.assertEqual(len(gpu), 1)
+        self.assertEqual((gpu[0]["version"], gpu[0]["distro"], gpu[0]["detail"]["package"], gpu[0]["detail"]["gpu_line"]),
+                         ("580.173.02", False, "nvidia-driver-580-open", "tesla"))
+        data = assets.import_inventory(linux.replace("# gpu: NVIDIA H100 80GB HBM3, 580.173.02\n", ""), "gpu02")
+        gpu = [a for a in data["assets"] if a["key"] == "nvidia-driver-linux" and a["detail"].get("host") == "gpu02"]
+        self.assertEqual([(a["version"], a["detail"]["via"]) for a in gpu], [("580.173.02", "package")])
+        win = WINDOWS + "gpu\tNVIDIA GeForce RTX 4090\t32.0.15.8278\ngpu\tMicrosoft Basic Display Adapter\t10.0.1.0\n"
+        data = assets.import_inventory(win, "WIN-GPU")
+        gpu = [a for a in data["assets"] if a["key"] == "nvidia-driver-windows" and a["detail"].get("host") == "WIN-GPU"]
+        self.assertEqual([(a["version"], a["detail"]["gpu_line"]) for a in gpu], [("582.78", "geforce")])
+        for host in ("gpu01", "gpu02", "WIN-GPU"):
+            assets.delete_import(host)
+
+    def test_local_nvidia_prefers_loaded_module(self):
+        import tempfile as tf
+        with tf.TemporaryDirectory() as td:
+            proc = pathlib.Path(td) / "version"
+            proc.write_text("NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  580.173.02  Release Build  (x)\n")
+            self.assertEqual(assets.loaded_nvidia_version(proc), "580.173.02")
+            packages = "nvidia-driver-580-open\t580.196.07-0ubuntu0.24.04.1\tii \n"
+            found, notes = [], []
+            with mock.patch.object(assets, "run", return_value=None):  # nvidia-smi: version mismatch
+                assets.collect_nvidia(found, packages, "dpkg", notes, proc)
+        self.assertEqual([(a["version"], a["detail"]["via"], a["detail"]["installed"]) for a in found],
+                         [("580.173.02", "kernel-module", "580.196.07")])
+        self.assertIn("재부팅", notes[0])
 
     def test_import_validation(self):
         with self.assertRaises(ValueError):

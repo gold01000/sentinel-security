@@ -65,8 +65,14 @@ class ExcerptTests(unittest.TestCase):
         v = fr.parse_verdict(raw)
         self.assertEqual((v["verdict"], v["severity"], v["missing_fact"], v["fix"]), ("needs_validation", None, "호출부", None))
         v = fr.parse_verdict('{"verdict":"confirmed","reason":"6행 입력","severity":"High","fix":"바인딩"}')
-        self.assertEqual((v["label"], v["severity"]), ("확인됨", "high"))
+        self.assertEqual((v["label"], v["severity"]), ("확정", "high"))
+        self.assertEqual(v["severity_basis"], "응답에 심각도 근거가 없습니다.")
         self.assertEqual(fr.parse_verdict('{"verdict":"rejected","reason":"상수","severity":"low"}')["severity"], None)
+        v = fr.parse_verdict('{"verdict":"likely","reason":"r","missing_fact":"입력 출처","severity":"medium",'
+                             '"severity_basis":"인증 필요·낮은 난이도·단일 사용자","cwe":"CWE-089: SQLi"}')
+        self.assertEqual((v["label"], v["severity"], v["cwe"], v["missing_fact"]), ("유력", "medium", ["CWE-89"], "입력 출처"))
+        v = fr.parse_verdict('{"verdict":"note","reason":"테스트 코드","severity":"low","cwe":"CWE-1"}')
+        self.assertEqual((v["label"], v["severity"], v["severity_basis"], v["cwe"]), ("참고", None, None, []))
         with self.assertRaises(ValueError):
             fr.parse_verdict('{"verdict":"maybe"}')
         with self.assertRaises(ValueError):
@@ -77,7 +83,7 @@ class ExcerptTests(unittest.TestCase):
         answers = iter(['{"verdict":"confirmed","reason":"42행","severity":"high","fix":"파라미터 바인딩"}',
                         "not json"])
 
-        def complete(system, user):
+        def complete(system, user, finding_id=None):
             prompts.append(user)
             return next(answers)
 
@@ -93,13 +99,18 @@ class ExcerptTests(unittest.TestCase):
         self.assertNotIn("review", findings[3])
         self.assertTrue(all("hunter2-very-secret" not in p for p in prompts))
         self.assertIn("code_excerpt", json.loads(prompts[0].split("\n", 1)[1]))
+        cov = summary["coverage"]
+        self.assertEqual((cov["total"], cov["reviewed"], cov["unreviewed"]), (5, 1, 4))
+        self.assertEqual((cov["reasons"]["failed"], cov["reasons"]["info"], cov["reasons"]["no_context"]), (1, 1, 1))
+        self.assertEqual(sum(cov["reasons"]["not_reviewable"].values()), 1)
 
     def test_review_limit(self):
         findings = [finding(line=n) for n in range(1, 60)]
         summary = fr.review({"model": "m"}, findings, self.root,
-                            complete=lambda s, u: '{"verdict":"rejected","reason":"테스트"}')
+                            complete=lambda s, u, f=None: '{"verdict":"rejected","reason":"테스트"}')
         self.assertEqual(summary["reviewed"], fr.MAX_REVIEWS)
         self.assertEqual(summary["skipped"], 59 - fr.MAX_REVIEWS)
+        self.assertEqual(summary["coverage"]["reasons"]["over_limit"], 59 - fr.MAX_REVIEWS)
 
 
 class JobIntegrationTests(unittest.TestCase):
@@ -110,18 +121,21 @@ class JobIntegrationTests(unittest.TestCase):
         (root / "tool.html").write_text("<html><script>\nconst x = location.hash;\neval(x);\n</script></html>",
                                         encoding="utf-8")
         settings = {**DEFAULT_SETTINGS, "llm_enabled": True, "model": "fixture"}
-        calls = []
+        calls, job_id = [], [None]
 
-        def fake_complete(s, system, user):
+        def fake_complete(s, system, user, trace=None):
             calls.append(user)
+            self.assertEqual((trace["job"], trace["stage"]), (job_id[0], "finding_review"))
             return '{"verdict":"confirmed","reason":"2행 location.hash가 3행 eval에 도달","severity":"high","fix":"eval 제거"}'
 
         analyze = mock.Mock(return_value={"status": "completed", "text": "요약", "model": "fixture"})
         with mock.patch.object(llm, "complete", fake_complete), mock.patch.object(llm, "analyze", analyze):
             manager = Manager()
             self.addCleanup(manager.shutdown)
-            job = manager.create({"kind": "source", "source_path": str(root), "skills": [CLIENT_BUNDLE], "use_llm": True},
-                                 settings)
+            with manager.lock:  # hold the worker until the id is known to the fake
+                job = manager.create({"kind": "source", "source_path": str(root), "skills": [CLIENT_BUNDLE], "use_llm": True},
+                                     settings)
+                job_id[0] = job["id"]
             for _ in range(200):
                 job = manager.get(job["id"])
                 if job["status"] not in ("queued", "running", "analyzing"):
@@ -129,7 +143,9 @@ class JobIntegrationTests(unittest.TestCase):
                 time.sleep(0.05)
         reviewed = [f for f in job["findings"] if f.get("review")]
         self.assertTrue(reviewed, job["findings"])
-        self.assertEqual(reviewed[0]["review"]["label"], "확인됨")
+        self.assertEqual(reviewed[0]["review"]["label"], "확정")
+        self.assertIn("coverage", job["review"])
+        self.assertIn("entrypoints", job["overview"])
         self.assertEqual(job["review"]["counts"]["confirmed"], len(reviewed))
         self.assertTrue(calls)
         sent = analyze.call_args[0][1]

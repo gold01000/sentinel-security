@@ -1,19 +1,22 @@
 """Asset inventory for advisory matching.
 
 Local collection runs a fixed allow-list of read-only commands without a shell. Other servers are
-covered by uploading their package list (dpkg-query, dpkg -l or rpm -qa output); network devices
-are registered by the user or imported from CSV.
+covered by uploading their package list (dpkg-query, dpkg -l or rpm -qa output, or the Windows
+PowerShell inventory shown in the UI); network devices are registered by the user or imported from CSV.
 """
 import csv
 import datetime
+import hashlib
 import io
 import json
+import pathlib
 import re
 import secrets
 import shutil
 import subprocess
+from pathlib import PureWindowsPath
 
-from .advisories import KNOWN_PRODUCTS, upstream_version
+from .advisories import KNOWN_PRODUCTS, gpu_line, upstream_version
 from .storage import DATA, LOCK, atomic_json
 
 ASSETS_FILE = DATA / "assets.json"
@@ -35,6 +38,10 @@ RPM_PACKAGES = [
     (r"mysql-server|mysql-community-server", "mysql"), (r"mariadb-server", "mariadb"), (r"redis", "redis"),
     (r"docker-ce", "docker"), (r"nodejs", "nodejs"), (r"python3", "python"), (r"tomcat", "tomcat"), (r"sudo", "sudo"),
 ]
+# NVIDIA driver packages carry NVIDIA's own version (580.173.02-0ubuntu0.24.04.1): no distro backports.
+NVIDIA_PACKAGES = [(r"nvidia-driver-\d{3}(?:-server)?(?:-open)?", "nvidia-driver-linux"),
+                   (r"libnvidia-compute-\d{3}(?:-server)?", "nvidia-driver-linux"),
+                   (r"nvidia-driver(?:-cuda)?", "nvidia-driver-linux")]
 # Distribution builds may backport fixes without changing the upstream version number.
 DISTRO_RE = re.compile(r"ubuntu|debian|deb\d|\+deb|\.el\d|\.fc\d|amzn|suse|\.sles", re.I)
 IMAGE_ENV = {"PG_VERSION": "postgresql", "PHP_VERSION": "php", "NGINX_VERSION": "nginx", "HTTPD_VERSION": "apache-httpd",
@@ -81,6 +88,7 @@ def asset(key, version, source, location, name="", distro=False, detail=None):
 
 
 def collect_packages(found, notes):
+    """Add assets for known packages. Returns (package list text, manager) for later collectors."""
     out = run(["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${db:Status-Abbrev}\n"])
     rules, manager = DPKG_PACKAGES, "dpkg"
     if out is None:
@@ -88,7 +96,7 @@ def collect_packages(found, notes):
         rules, manager = RPM_PACKAGES, "rpm"
     if out is None:
         notes.append("패키지 관리자(dpkg·rpm) 조회를 하지 못했습니다.")
-        return
+        return "", ""
     seen = set()
     for line in out.splitlines():
         parts = line.split("\t")
@@ -101,6 +109,63 @@ def collect_packages(found, notes):
                 found.append(asset(key, ver, "local", "이 서버 · 패키지 " + pkg, distro=bool(DISTRO_RE.search(ver)),
                                    detail={"package": pkg, "manager": manager}))
                 break
+    return out, manager
+
+
+def nvidia_packages(text):
+    """[(package, upstream version)] of installed NVIDIA driver packages in a dpkg/rpm tab list."""
+    found = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and (len(parts) < 3 or parts[2].startswith("ii")):
+            if any(re.fullmatch(pattern, parts[0]) for pattern, _ in NVIDIA_PACKAGES):
+                found.append((parts[0], upstream_version(parts[1])))
+    return found
+
+
+NVIDIA_PROC = pathlib.Path("/proc/driver/nvidia/version")
+NVIDIA_MODULE_RE = re.compile(r"Kernel Module\b.*?\s(\d{3}\.\d+(?:\.\d+)?)\s")
+
+
+def loaded_nvidia_version(path=None):
+    """Version of the NVIDIA kernel module in memory (what actually runs until the next reboot)."""
+    try:
+        text = (path or NVIDIA_PROC).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = NVIDIA_MODULE_RE.search(text)
+    return m.group(1) if m else ""
+
+
+def collect_nvidia(found, packages, manager, notes, proc=None):
+    """GPU driver of this server. The loaded kernel module wins over installed packages: after an
+    update the new libraries are installed but the old module keeps running until a reboot."""
+    pkgs = nvidia_packages(packages)
+    installed = next((v for p, v in pkgs if p.startswith("nvidia-driver") and v), "")
+    package = next((p for p, v in pkgs if p.startswith("nvidia-driver") and v), "")
+    loaded = loaded_nvidia_version(proc)
+    if loaded and installed and loaded != installed:
+        notes.append(f"NVIDIA 드라이버: 설치된 버전은 {installed}이지만 실행 중인 커널 모듈은 {loaded}입니다. "
+                     "재부팅 전에는 이전 드라이버가 쓰이므로 실행 중인 버전으로 판정합니다.")
+    out = run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"])
+    seen = set()
+    for line in (out or "").splitlines():
+        name, _, version = line.rpartition(",")
+        name, version = name.strip(), version.strip()
+        if not re.match(r"\d+\.\d+", version) or (version, name) in seen:
+            continue
+        seen.add((version, name))
+        found.append(asset("nvidia-driver-linux", loaded or version, "local", f"이 서버 · GPU {name}",
+                           detail={"gpu": name, "gpu_line": gpu_line(name), "package": package, "manager": manager,
+                                   "via": "nvidia-smi", "installed": installed}))
+    if seen:
+        return
+    version = loaded or installed
+    if version:
+        where = "실행 중인 커널 모듈" if loaded else "패키지 " + package
+        found.append(asset("nvidia-driver-linux", version, "local", "이 서버 · " + where,
+                           detail={"package": package, "manager": manager, "installed": installed,
+                                   "via": "kernel-module" if loaded else "package"}))
 
 
 def collect_kernel(found):
@@ -162,7 +227,8 @@ def collect_docker(found, notes):
 def collect():
     """Collect local server and Docker assets, replacing previous automatic entries."""
     found, notes = [], []
-    collect_packages(found, notes)
+    packages, manager = collect_packages(found, notes)
+    collect_nvidia(found, packages, manager, notes)
     collect_kernel(found)
     collect_binaries(found)
     collect_docker(found, notes)
@@ -233,7 +299,7 @@ def import_csv(text):
 ARCH_RE = r"(?:x86_64|noarch|i[3-6]86|aarch64|ppc64le|s390x|armv7hl|src)"
 RPM_QA_RE = re.compile(rf"^([\w.+-]+?)-([^-\s]+)-([^-\s]+)\.{ARCH_RE}$")
 DPKG_L_RE = re.compile(r"^([a-zA-Z]{2,3})\s+(\S+)\s+(\S+)\s+\S+(?:\s|$)")
-HEADER_RE = re.compile(r"^#\s*(host|hostname|kernel|os|manager)\s*[:=]\s*(.*?)\s*$", re.I)
+HEADER_RE = re.compile(r"^#\s*(host|hostname|kernel|os|manager|gpu)\s*[:=]\s*(.*?)\s*$", re.I)
 
 
 def parse_inventory(text):
@@ -244,7 +310,7 @@ def parse_inventory(text):
     Optional ``# host:``, ``# kernel:``, ``# os:`` and ``# manager:`` comment lines add context.
     Returns a dict with header values, ``packages`` [(name, version, manager)] and counts.
     """
-    info = {"host": "", "kernel": "", "os": "", "manager": "", "packages": [], "ignored": 0, "not_installed": 0}
+    info = {"host": "", "kernel": "", "os": "", "manager": "", "packages": [], "gpus": [], "ignored": 0, "not_installed": 0}
     for raw in text.splitlines():
         line = raw.strip().lstrip("\ufeff")
         if not line:
@@ -252,7 +318,12 @@ def parse_inventory(text):
         m = HEADER_RE.match(line)
         if m:
             field = "host" if m.group(1).lower() == "hostname" else m.group(1).lower()
-            info[field] = m.group(2)[:200]
+            if field == "gpu":  # "# gpu: NVIDIA GB10, 580.173.02" (nvidia-smi name,driver_version)
+                name, _, version = m.group(2).rpartition(",")
+                if re.match(r"\d+\.\d+", version.strip()):
+                    info["gpus"].append((name.strip()[:120], version.strip()[:40]))
+            else:
+                info[field] = m.group(2)[:200]
             continue
         if line.startswith(("#", "Desired=", "|", "+++", "||/")):
             continue
@@ -287,6 +358,144 @@ def parse_inventory(text):
     return info
 
 
+# ---------------------------------------------------------------- Windows servers
+# Windows has no package manager: the PowerShell inventory lists installed programs (registry Uninstall keys),
+# OpenSSL DLLs bundled inside programs, and the OpenSSH version. Line formats (tab separated):
+#   app  DisplayName  DisplayVersion  Publisher
+#   dll  FullPath     ProductVersion
+#   ssh  "ssh -V" output  ssh.exe path  sshd service status
+WINDOWS_RE = re.compile(r"^\ufeff?(?:#\s*manager\s*[:=]\s*windows\s*$|(?:app|dll|ssh)\t)", re.I | re.M)
+# (DisplayName pattern, product, version taken from the name instead of DisplayVersion)
+WINDOWS_APPS = [
+    (r"Git(?: version [\d.]+)?", "git", False),
+    (r"(?:Win(?:32|64) )?OpenSSL\b.*", "openssl", False),
+    (r"PostgreSQL \d+(?:\.\d+)?", "postgresql", False),
+    (r"MySQL Server \d+\.\d+", "mysql", False),
+    (r"MariaDB \d+\.\d+(?: \(x64\))?", "mariadb", False),
+    (r"Apache Tomcat \d+(?:\.\d+)*\b.*", "tomcat", False),
+    (r"Node\.js", "nodejs", False),
+    # Python's DisplayVersion encodes the release level (3.12.1150.0); the name carries the real version.
+    (r"Python (\d+\.\d+\.\d+)(?: \((?:32|64)-bit\))?", "python", True),
+    (r"Jenkins(?: \d.*)?", "jenkins", False),
+    (r"Redis(?: on Windows)?(?: \d.*)?", "redis", False),
+]
+OPENSSL_DLL_RE = re.compile(r"^(?:libssl|libcrypto)(?:-\d+(?:_\d+)?)?(?:-x64|-arm64)?\.dll$|^(?:ssleay32|libeay32)\.dll$", re.I)
+SSH_VERSION_RE = re.compile(r"OpenSSH_(?:for_Windows_)?(\d+\.\d+(?:p\d+)?)")
+MAX_WINDOWS_DLLS = 300
+
+
+def windows_version(raw, openssl=False):
+    """Normalize a Windows version string: '9.0.85.0' → '9.0.85'; OpenSSL FileVersion '1.1.1.23' → '1.1.1w'."""
+    m = re.match(r"\s*v?(\d+(?:\.\d+)*(?:[a-z]{1,3}\d*(?![a-z]))?)", str(raw or ""))
+    if not m:
+        return ""
+    version = m.group(1)
+    parts = version.split(".")
+    if openssl and re.fullmatch(r"[01]\.\d+\.\d+\.\d+", version) and 1 <= int(parts[3]) <= 26:
+        return ".".join(parts[:3]) + chr(96 + int(parts[3]))
+    if len(parts) == 4 and parts[3] == "0":
+        return ".".join(parts[:3])
+    return version
+
+
+def nvidia_windows_version(raw):
+    """Windows reports NVIDIA drivers as 32.0.15.8278; NVIDIA calls that 582.78 (last five digits)."""
+    parts = str(raw or "").strip().split(".")
+    if len(parts) != 4 or not all(x.isdigit() for x in parts):
+        return windows_version(raw)
+    digits = parts[2] + parts[3].zfill(4)
+    return f"{int(digits[-5:-2])}.{digits[-2:]}"
+
+
+def windows_program(path):
+    """Name the program that ships a file: the folder under Program Files, else the file's folder."""
+    parts = PureWindowsPath(path).parts
+    for i, part in enumerate(parts[:-1]):
+        if part.lower() in ("program files", "program files (x86)") and i + 1 < len(parts) - 1:
+            return parts[i + 1]
+    return str(PureWindowsPath(path).parent)
+
+
+def parse_windows(text):
+    """Parse the Windows PowerShell inventory. Returns the same header fields as ``parse_inventory``."""
+    info = {"host": "", "kernel": "", "os": "", "manager": "windows", "apps": [], "dlls": [], "ssh": [], "gpus": [],
+            "ignored": 0, "not_installed": 0}
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        m = HEADER_RE.match(line)
+        if m:
+            field = "host" if m.group(1).lower() == "hostname" else m.group(1).lower()
+            if field not in ("manager", "gpu"):
+                info[field] = m.group(2)[:200]
+            continue
+        if line.startswith("#"):
+            continue
+        parts = [x.strip() for x in raw.strip("\r\n\ufeff").split("\t")]
+        kind = parts[0].lower()
+        if kind == "app" and len(parts) >= 3 and parts[1]:
+            info["apps"].append((parts[1][:200], parts[2][:80], parts[3][:120] if len(parts) > 3 else ""))
+        elif kind == "dll" and len(parts) >= 3 and parts[1]:
+            info["dlls"].append((parts[1][:400], parts[2][:80]))
+        elif kind == "gpu" and len(parts) >= 3 and parts[1]:
+            info["gpus"].append((parts[1][:120], parts[2][:40]))
+        elif kind == "ssh" and len(parts) >= 2:
+            info["ssh"].append((parts[1][:200], parts[2][:400] if len(parts) > 2 else "",
+                                parts[3][:40] if len(parts) > 3 else ""))
+        else:
+            info["ignored"] += 1
+    info["packages"] = info["apps"] + info["dlls"] + info["ssh"] + info["gpus"]
+    return info
+
+
+def windows_assets(info, host):
+    """Turn a parsed Windows inventory into assets. Each asset has a stable ``group`` for its id."""
+    found, seen = [], set()
+
+    def add(key, version, group, location, detail, distro=False):
+        if not version or (key, version, group) in seen:
+            return
+        seen.add((key, version, group))
+        a = asset(key, version, "import", location, distro=distro,
+                  detail={"host": host, "manager": "windows", "package": group, **detail})
+        found.append(a)
+
+    for name, display_version, publisher in info["apps"]:
+        for pattern, key, from_name in WINDOWS_APPS:
+            m = re.fullmatch(pattern, name)
+            if m:
+                version = windows_version(m.group(1) if from_name else display_version, key == "openssl")
+                add(key, version, key, f"{host} · 프로그램 {name}",
+                    {"kind": "app", "display_name": name, "publisher": publisher})
+                break
+    dlls = 0
+    for path, raw_version in info["dlls"]:
+        name = PureWindowsPath(path).name
+        if not OPENSSL_DLL_RE.match(name) or dlls >= MAX_WINDOWS_DLLS:
+            continue
+        version = windows_version(raw_version, openssl=True)
+        folder = str(PureWindowsPath(path).parent)
+        program = windows_program(path)
+        before = len(found)
+        add("openssl", version, folder, f"{host} · {program}에 포함된 OpenSSL ({name})",
+            {"kind": "dll", "path": path, "folder": folder, "program": program})
+        dlls += len(found) - before
+    for name, raw in info["gpus"]:
+        if "nvidia" in name.lower():
+            version = nvidia_windows_version(raw)
+            add("nvidia-driver-windows", version, "gpu-" + name, f"{host} · GPU {name}",
+                {"kind": "gpu", "gpu": name, "gpu_line": gpu_line(name), "windows_version": raw})
+    for output, exe, service in info["ssh"]:
+        m = SSH_VERSION_RE.search(output)
+        if m:
+            inbox = "\\system32\\openssh\\" in exe.lower()
+            state = f"sshd 서비스 {service}" if service else "sshd 서비스 없음"
+            add("openssh", m.group(1), "openssh", f"{host} · OpenSSH ({state})",
+                {"kind": "ssh", "path": exe, "service": service, "inbox": inbox}, distro=inbox)
+    return found
+
+
 def clean_host(value):
     host = re.sub(r"\s+", " ", str(value or "")).strip()[:80]
     if any(ord(ch) < 32 for ch in host):
@@ -300,12 +509,16 @@ def import_inventory(text, host="", file_name=""):
         raise ValueError("패키지 목록 파일 내용이 없습니다.")
     if len(text.encode("utf-8", errors="replace")) > MAX_INVENTORY_BYTES:
         raise ValueError(f"패키지 목록은 최대 {MAX_INVENTORY_BYTES // 1024 // 1024} MB입니다.")
-    info = parse_inventory(text)
+    windows = bool(WINDOWS_RE.search(text[:200000]))
+    info = parse_windows(text) if windows else parse_inventory(text)
     host = clean_host(host) or clean_host(info["host"])
     if not host:
         raise ValueError("서버 이름을 입력하세요. 파일에 '# host:' 줄이 있으면 자동으로 사용합니다.")
     if not info["packages"] and not info["kernel"]:
-        raise ValueError("패키지 목록 형식을 인식하지 못했습니다. dpkg-query·dpkg -l·rpm -qa 출력인지 확인하세요.")
+        raise ValueError("패키지 목록 형식을 인식하지 못했습니다. dpkg-query·dpkg -l·rpm -qa 출력이나 "
+                         "Windows PowerShell 수집 결과인지 확인하세요.")
+    if windows:
+        return save_import(host, info, windows_assets(info, host), "windows", "", file_name, windows=True)
     manager = info["manager"].lower() if info["manager"].lower() in ("dpkg", "rpm") else ""
     rules = {"dpkg": DPKG_PACKAGES, "rpm": RPM_PACKAGES}.get(manager, DPKG_PACKAGES + RPM_PACKAGES)
     stamp = now()
@@ -320,16 +533,39 @@ def import_inventory(text, host="", file_name=""):
                                        distro=bool(DISTRO_RE.search(version)),
                                        detail={"host": host, "package": pkg, "manager": mgr}))
                 break
+    pkgs = nvidia_packages("\n".join(f"{p}\t{v}" for p, v, _ in info["packages"]))
+    for name, version in info["gpus"]:
+        if ("nvidia-driver-linux", version) not in seen:
+            seen.add(("nvidia-driver-linux", version))
+            pkg = next((p for p, v in pkgs if p.startswith("nvidia-driver") and v == version), "")
+            found.append(asset("nvidia-driver-linux", version, "import", f"{host} · GPU {name}",
+                               detail={"host": host, "gpu": name, "gpu_line": gpu_line(name), "package": pkg,
+                                       "manager": manager, "via": "nvidia-smi"}))
+    if not info["gpus"]:
+        for pkg, version in pkgs:
+            if pkg.startswith("nvidia-driver") and version and ("nvidia-driver-linux", version) not in seen:
+                seen.add(("nvidia-driver-linux", version))
+                found.append(asset("nvidia-driver-linux", version, "import", f"{host} · 패키지 {pkg}",
+                                   detail={"host": host, "package": pkg, "manager": manager, "via": "package"}))
     kernel = info["kernel"].strip()
     if kernel and re.match(r"\d+\.\d+", kernel):
         found.append(asset("linux-kernel", kernel, "import", f"{host} · 실행 중인 커널",
                            distro=bool(re.search(r"-\d|-[a-z]", kernel)),
                            detail={"host": host, "package": "linux-image-" + kernel, "uname": kernel,
                                    "manager": manager or ("rpm" if re.search(r"\.el\d|\.fc\d|amzn", kernel) else "dpkg")}))
+    return save_import(host, info, found, manager, kernel, file_name, stamp=stamp)
+
+
+def save_import(host, info, found, manager, kernel, file_name, stamp=None, windows=False):
+    """Replace one server's imported assets with ``found`` and record the import summary."""
+    stamp = stamp or now()
     for a in found:
         a["collected_at"] = stamp
         # Stable ids keep per-asset action statuses when the same server's list is uploaded again.
-        a["id"] = "import-" + re.sub(r"[^\w.-]", "_", f"{host}-{a['key']}-{a['detail']['package']}")[:140]
+        label = f"{host}-{a['key']}-{a['detail']['package']}"
+        a["id"] = "import-" + re.sub(r"[^\w.-]", "_", label)[:140]
+        if windows:  # Windows folders are long and may differ only near the end
+            a["id"] = a["id"][:100] + "-" + hashlib.sha256(label.encode()).hexdigest()[:10]
     summary = {"host": host, "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
                "kernel": kernel[:80], "manager": manager or "", "packages": len(info["packages"]),
                "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"]}
