@@ -9,6 +9,7 @@
   <script defer src="/app.js"></script>
   <script defer src="/chat.js"></script>
   <script defer src="/advisory.js"></script>
+  <script defer src="/posture.js"></script>
   <script defer src="/users.js"></script>
 </head>
 <body>
@@ -22,6 +23,7 @@
         <button class="nav-item active" data-view="source"><span class="nav-icon">‹›</span>소스코드 점검<span class="nav-dot"></span></button>
         <button class="nav-item" data-view="web"><span class="nav-icon">◎</span>웹 점검<span class="nav-dot"></span></button>
         <button class="nav-item" data-view="advisory"><span class="nav-icon">▤</span>보안권고 대응<span class="nav-dot"></span></button>
+        <button class="nav-item" data-view="posture"><span class="nav-icon">▦</span>자산보안관리<span class="nav-dot"></span></button>
       </nav>
       <div class="history-heading"><span class="nav-label">최근 점검</span><button id="refresh-history" class="icon-button" title="점검 이력 새로고침" aria-label="점검 이력 새로고침">↻</button></div>
       <div id="history-list" class="history-list"><p class="history-empty">첫 점검을 시작하면<br>이곳에 기록이 쌓입니다.</p></div>
@@ -35,6 +37,7 @@
           <button class="tab active" data-view="source">소스코드 점검</button>
           <button class="tab" data-view="web">웹 점검</button>
           <button class="tab" data-view="advisory">보안권고 대응</button>
+          <button class="tab" data-view="posture">자산보안관리</button>
         </nav>
         <div id="scan-workspace">
           <div id="scan-panel">
@@ -91,6 +94,7 @@
                   <details class="api-details" data-min-role="operator"><summary>본문 붙여 넣기 <span>PDF가 없을 때</span></summary><div class="details-body"><textarea id="adv-paste" rows="6" placeholder="권고문 본문을 붙여 넣으세요."></textarea><button class="button secondary" id="adv-paste-submit">본문으로 등록</button></div></details>
                   <p class="field-hint">배포 추적 워터마크(수신자 ID·IP·이름)는 제거하고 저장합니다. 원본 파일은 보관하지 않습니다.</p>
                 </div>
+                <div id="adv-dup-bar" class="adv-dup-bar hidden" data-min-role="admin"></div>
                 <div id="adv-list" class="adv-list"></div>
               </section>
               <section class="card"><div class="card-heading"><div><span class="section-number">02</span><h2>자산</h2></div><button class="button secondary adv-small" id="asset-collect" data-min-role="operator">이 서버·Docker 수집</button></div>
@@ -110,12 +114,25 @@ $keys = &#x27;HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*&#x27;,
 foreach ($p in Get-ItemProperty $keys -ErrorAction SilentlyContinue) {
   if ($p.DisplayName) { $out += &quot;app`t$($p.DisplayName)`t$($p.DisplayVersion)`t$($p.Publisher)&quot; }
 }
-$roots = $dirs | Where-Object { $_ -and (Test-Path $_) }
-foreach ($f in Get-ChildItem $roots -Recurse -File -Include &#x27;libssl*.dll&#x27;, &#x27;libcrypto*.dll&#x27;, &#x27;ssleay32.dll&#x27;, &#x27;libeay32.dll&#x27; -ErrorAction SilentlyContinue) {
-  $v = $f.VersionInfo.ProductVersion
-  if (-not $v) { $v = $f.VersionInfo.FileVersion }
-  $out += &quot;dll`t$($f.FullName)`t$v&quot;
+$names = &#x27;libssl*.dll&#x27;, &#x27;libcrypto*.dll&#x27;, &#x27;ssleay32.dll&#x27;, &#x27;libeay32.dll&#x27;
+$todo = New-Object &#x27;System.Collections.Generic.Stack[string]&#x27;
+foreach ($r in $dirs) { if ($r -and (Test-Path $r)) { $todo.Push($r) } }
+$skipped = 0
+while ($todo.Count) {
+  $d = $todo.Pop()
+  try {
+    foreach ($s in [System.IO.Directory]::GetDirectories($d)) {
+      if (-not ([System.IO.File]::GetAttributes($s) -band [System.IO.FileAttributes]::ReparsePoint)) { $todo.Push($s) }
+    }
+    foreach ($n in $names) {
+      foreach ($f in [System.IO.Directory]::GetFiles($d, $n)) {
+        $i = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($f)
+        $out += &quot;dll`t$f`t$($i.ProductVersion)`t$($i.FileVersion)&quot;
+      }
+    }
+  } catch { $skipped++ }
 }
+if ($skipped) { $out += &quot;# skipped: $skipped folders (access denied)&quot; }
 foreach ($g in Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like &#x27;*NVIDIA*&#x27; }) {
   $out += &quot;gpu`t$($g.Name)`t$($g.DriverVersion)&quot;
 }
@@ -126,8 +143,8 @@ if ($ssh) {
   $out += &quot;ssh`t$ver`t$($ssh.Source)`t$svc&quot;
 }
 $out | Out-File -Encoding utf8 &quot;packages-$env:COMPUTERNAME.txt&quot;
-&quot;저장: $(Resolve-Path &quot;packages-$env:COMPUTERNAME.txt&quot;)&quot;</code></pre><button class="text-button" data-copy="inv-cmd-win">명령 복사</button>
-                    <p class="field-hint">설치 프로그램 목록(Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js, Python, Jenkins, Redis), Program Files 안의 OpenSSL DLL 파일 버전, NVIDIA GPU 드라이버 버전, OpenSSH 버전을 읽습니다. 관리자 권한은 필요 없지만, 권한이 없는 폴더는 건너뜁니다. 프로그램 안에 들어 있는 OpenSSL은 해당 프로그램 이름으로 표시됩니다. Windows 자체 보안 업데이트(KB)는 판정하지 않습니다.</p>
+&quot;저장: $(Resolve-Path &quot;packages-$env:COMPUTERNAME.txt&quot;) (권한이 없어 건너뛴 폴더 $skipped개)&quot;</code></pre><button class="text-button" data-copy="inv-cmd-win">명령 복사</button>
+                    <p class="field-hint">설치 프로그램 목록(Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js, Python, Jenkins, Redis), Program Files 안의 OpenSSL DLL 파일 버전, NVIDIA GPU 드라이버 버전, OpenSSH 버전을 읽습니다. 관리자 권한은 필요 없으며, 권한이 없는 폴더는 오류 없이 건너뛰고 개수만 알려 줍니다. 관리자 PowerShell로 실행하면 더 많은 폴더를 확인합니다. 프로그램 안에 들어 있는 OpenSSL은 해당 프로그램 이름으로 표시됩니다. Windows 자체 보안 업데이트(KB)는 판정하지 않습니다.</p>
                     <label for="inv-host">서버 이름 <small>비우면 파일의 '# host:' 값을 사용합니다. 같은 이름으로 다시 올리면 바뀐 목록으로 교체합니다.</small></label><input id="inv-host" placeholder="예: 대외 웹서버 web01">
                     <label for="inv-file" class="button secondary">패키지 목록 파일 선택</label><input id="inv-file" type="file" accept=".txt,.log,.lst,.csv,text/plain" hidden>
                     <p id="inv-status" class="field-hint">TXT, 최대 8 MB</p>
@@ -144,6 +161,17 @@ $out | Out-File -Encoding utf8 &quot;packages-$env:COMPUTERNAME.txt&quot;
             </div>
             <section class="card adv-main" id="adv-detail"></section>
           </div>
+        </section>
+        <section id="posture-view" class="hidden">
+          <div class="posture-toolbar">
+            <div class="posture-stats" id="posture-stats"></div>
+            <div class="posture-buttons"><label class="checkbox-line posture-filter"><input type="checkbox" id="posture-open-only"><span>조치가 남은 권고문만</span></label><button class="button secondary" id="posture-refresh">↻ 새로고침</button><button class="button primary" data-min-role="operator" id="posture-reassess" title="확인 완료한 모든 권고문을 등록 자산으로 다시 판정합니다">전체 재판정</button></div>
+          </div>
+          <div class="posture-layout">
+            <section class="card"><div class="card-heading"><div><span class="section-number">01</span><h2>보유 시스템</h2></div><span class="subtle-label">SYSTEMS</span></div><div id="posture-systems"></div><p class="field-hint posture-hint">시스템은 보안권고 대응의 <strong>다른 서버 패키지 목록 가져오기</strong>로 추가합니다. 시스템을 누르면 그 시스템의 권고문별 조치 현황을 봅니다.</p></section>
+            <section class="card"><div class="card-heading"><div><span class="section-number">02</span><h2>권고문별 조치 현황</h2></div><span class="subtle-label">ADVISORY × SYSTEM</span></div><div class="posture-legend" id="posture-legend"></div><div id="posture-matrix" class="result-table-wrap"></div></section>
+          </div>
+          <section class="card mt-22" id="posture-detail"></section>
         </section>
         <section id="users-view" class="hidden">
           <div class="users-grid">

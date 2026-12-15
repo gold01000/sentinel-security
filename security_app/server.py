@@ -23,7 +23,7 @@ from .advisories import KNOWN_PRODUCTS, STATUS_LABELS
 SESSION_COOKIE = "sentinel_session"
 # Minimum role per mutation endpoint. Unlisted endpoints require admin.
 ROUTE_ROLES = {"/api/settings": "admin", "/api/models": "admin", "/api/discovery": "operator", "/api/uploads": "operator",
-               "/api/jobs": "operator", "/api/advisories": "operator", "/api/assets/collect": "operator",
+               "/api/jobs": "operator", "/api/advisories": "operator", "/api/advisories/merge": "admin", "/api/assets/collect": "operator",
                "/api/assets": "operator", "/api/assets/import": "operator", "/api/assets/delete": "operator",
                "/api/assets/inventory": "operator", "/api/assets/inventory/delete": "operator",
                "/api/users": "admin", "/api/users/update": "admin", "/api/users/delete": "admin"}
@@ -192,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.reply(200, {"status": "ok"})
             if not path.startswith("/api/"):
-                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/chat.js": "chat.js",
+                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/posture.js": "posture.js", "/chat.js": "chat.js",
                           "/users.js": "users.js", "/login.js": "login.js", "/styles.css": "styles.css",
                           "/ministry-logo.jpg": "ministry-logo.jpg"}
                 if path not in static:
@@ -240,10 +240,14 @@ class Handler(BaseHTTPRequestHandler):
                                         "pdf": advisory_service.pdf_available()})
             if path == "/api/assets":
                 return self.reply(200, assets.load())
+            if path == "/api/assets/posture":
+                return self.reply(200, advisory_service.posture())
+            if path == "/api/advisories/duplicates":
+                return self.reply(200, {"groups": advisory_service.duplicate_groups()})
             if path.startswith("/api/advisories/"):
                 rest = path[len("/api/advisories/"):].split("/")
                 if len(rest) == 1:
-                    return self.reply(200, advisory_service.load(rest[0]))
+                    return self.reply(200, advisory_service.detail(rest[0]))
                 if len(rest) == 2 and rest[1] == "report.csv":
                     advisory_service.path_for(rest[0])
                     return self.reply(200, advisory_service.report_csv(rest[0]), "text/csv; charset=utf-8",
@@ -337,8 +341,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(201, job)
             if path == "/api/advisories":
                 record = advisory_service.create(body, actor=self.user["username"])
+                if record.get("duplicate"):
+                    self.audit("advisory.duplicate", record["id"], record["title"][:100])
+                    return self.reply(200, record)
                 self.audit("advisory.create", record["id"], record["title"][:100])
                 return self.reply(201, record)
+            if path == "/api/advisories/merge":
+                removed = body.get("remove") if isinstance(body.get("remove"), list) else []
+                record = advisory_service.merge(str(body.get("keep", "")), [str(x) for x in removed][:20],
+                                                actor=self.user["username"])
+                self.audit("advisory.merge", record["id"], ("← " + ", ".join(str(x) for x in removed))[:200])
+                return self.reply(200, record)
             if path.startswith("/api/advisories/"):
                 rest = path[len("/api/advisories/"):].split("/")
                 if len(rest) == 1:

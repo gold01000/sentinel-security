@@ -2,6 +2,7 @@
 import base64
 import binascii
 import csv
+import hashlib
 import io
 import json
 import re
@@ -14,6 +15,7 @@ from . import assets
 from .storage import DATA, LOCK, atomic_json
 
 ADV_DIR = DATA / "advisories"
+MERGED_DIR = DATA / "advisories-merged"  # records removed by a merge, kept for recovery
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TEXT = 2 * 1024 * 1024
 PDF_TIMEOUT = 60
@@ -91,9 +93,55 @@ def create(body, actor=None):
     if "\x00" in text or len(re.sub(r"\s", "", text)) < 20:
         raise ValueError("권고문 내용을 찾을 수 없습니다. PDF 또는 UTF-8 텍스트를 확인하세요.")
     record = adv.parse_advisory(text, name)
+    mark = fingerprint(record.get("text", text))
+    existing = next((r for r in all_records() if fingerprint_of(r) == mark), None)
+    if existing:
+        return {**existing, "duplicate": True}
     record.update(id=secrets.token_hex(12), created_at=adv.now(), created_by=actor, confirmed=False, statuses={},
-                  assessment=None)
+                  assessment=None, fingerprint=mark)
     return save(record)
+
+
+def fingerprint(text):
+    """Identity of an advisory's content: whitespace-insensitive hash of the watermark-free text."""
+    return hashlib.sha256(re.sub(r"\s+", " ", str(text or "")).strip().encode("utf-8")).hexdigest()
+
+
+def fingerprint_of(record):
+    return record.get("fingerprint") or fingerprint(record.get("text", ""))
+
+
+def all_records():
+    if not ADV_DIR.exists():
+        return []
+    out = []
+    for p in ADV_DIR.glob("*.json"):
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            continue
+    return out
+
+
+def related(record, records=None):
+    """Other advisories with the same text (duplicates) or the same date and CVE set (possibly a revision)."""
+    records = all_records() if records is None else records
+    mark, cves = fingerprint_of(record), set(record.get("cves") or [])
+    dup, similar = [], []
+    for r in records:
+        if r["id"] == record["id"]:
+            continue
+        ref = {"id": r["id"], "title": r.get("title", ""), "created_at": r.get("created_at")}
+        if fingerprint_of(r) == mark:
+            dup.append(ref)
+        elif cves and set(r.get("cves") or []) == cves and (r.get("date") or "") == (record.get("date") or ""):
+            similar.append(ref)
+    return {"duplicates": dup, "similar": similar}
+
+
+def detail(identifier):
+    record = load(identifier)
+    return {**record, **related(record)}
 
 
 def summary_row(record):
@@ -106,15 +154,96 @@ def summary_row(record):
 
 
 def list_all():
-    if not ADV_DIR.exists():
-        return []
+    records = all_records()
+    counts = {}
+    for r in records:
+        counts[fingerprint_of(r)] = counts.get(fingerprint_of(r), 0) + 1
     rows = []
-    for p in ADV_DIR.glob("*.json"):
+    for r in records:
         try:
-            rows.append(summary_row(json.loads(p.read_text(encoding="utf-8"))))
-        except (ValueError, KeyError, OSError):
+            rows.append({**summary_row(r), "duplicates": counts[fingerprint_of(r)] - 1})
+        except KeyError:
             continue
     return sorted(rows, key=lambda r: (r["date"] or "", r["created_at"] or ""), reverse=True)
+
+
+def manual_statuses(record):
+    """Action records a person actually entered: not automatic verifications, not an untouched 'todo'."""
+    return sum(1 for v in (record.get("statuses") or {}).values()
+               if v.get("status") not in ("verified", "todo") or (v.get("note") or "").strip())
+
+
+def products_mark(record):
+    return hashlib.sha256(json.dumps(record.get("products") or [], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def duplicate_groups():
+    """Groups of advisories registered more than once, with the facts needed to pick the one to keep.
+
+    The suggested record has the most manual action records, then is confirmed, then belongs to the extraction
+    shared by the most copies, then was assessed most recently.
+    Extractions are labelled A, B, ... so a reviewer can see when copies were edited differently.
+    """
+    groups = {}
+    for r in all_records():
+        groups.setdefault(fingerprint_of(r), []).append(r)
+    out = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        variants = {}
+        rows = []
+        for r in sorted(members, key=lambda x: x.get("created_at") or ""):
+            variant = variants.setdefault(products_mark(r), chr(65 + len(variants)))
+            a = r.get("assessment") or {}
+            rows.append({"id": r["id"], "title": r.get("title", ""), "created_at": r.get("created_at"),
+                         "created_by": r.get("created_by") or "", "confirmed": bool(r.get("confirmed")),
+                         "assessed_at": a.get("assessed_at"), "products": len(r.get("products") or []),
+                         "rows": sum(len(p.get("rows") or []) for p in r.get("products") or []),
+                         "variant": variant, "statuses": manual_statuses(r),
+                         "actions_done": sum(1 for x in r.get("actions") or [] if x.get("done"))})
+        share = {v: sum(1 for x in rows if x["variant"] == v) for v in variants.values()}
+        # Copies extracted the same way by several uploads are likelier to be right than a lone variant.
+        best = max(rows, key=lambda x: (x["statuses"], x["confirmed"], share[x["variant"]], x["assessed_at"] or ""))
+        out.append({"title": rows[0]["title"], "date": members[0].get("date", ""), "members": rows,
+                    "keep": best["id"], "variants": len(variants)})
+    return sorted(out, key=lambda g: g["date"] or "", reverse=True)
+
+
+def merge(keep_id, remove_ids, actor=None):
+    """Fold duplicate advisories into ``keep_id`` and remove them.
+
+    Action statuses move to the kept record (the most recent wins for the same item), checked advisory
+    action items stay checked, and removed records are copied to ``advisories-merged`` before deletion.
+    """
+    keep = load(keep_id)
+    if not isinstance(remove_ids, list) or not remove_ids or keep_id in remove_ids:
+        raise ValueError("병합할 권고문을 선택하세요.")
+    mark = fingerprint_of(keep)
+    others = [load(i) for i in dict.fromkeys(remove_ids)]
+    if any(fingerprint_of(r) != mark for r in others):
+        raise ValueError("원문이 같은 권고문끼리만 병합할 수 있습니다.")
+    statuses = keep.setdefault("statuses", {})
+    for r in others:
+        for key, st in (r.get("statuses") or {}).items():
+            mine = statuses.get(key)
+            if not mine or (st.get("updated_at") or "") > (mine.get("updated_at") or ""):
+                statuses[key] = st
+        done = {x.get("text") for x in r.get("actions") or [] if x.get("done")}
+        for item in keep.get("actions") or []:
+            item["done"] = bool(item.get("done") or item.get("text") in done)
+    keep["fingerprint"] = mark
+    keep.setdefault("merged", []).extend({"id": r["id"], "created_at": r.get("created_at"), "merged_at": adv.now(),
+                                          "by": actor} for r in others)
+    if keep.get("assessment"):
+        keep["assessment"]["summary"] = adv.summarize(keep["assessment"].get("results") or [], statuses)
+    save(keep)
+    MERGED_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for r in others:
+        with LOCK:
+            atomic_json(MERGED_DIR / (r["id"] + ".json"), {**r, "merged_into": keep_id, "merged_at": adv.now()})
+        delete(r["id"])
+    return keep
 
 
 def clean_products(products):
@@ -246,3 +375,92 @@ def report_csv(identifier):
         w.writerow([record["title"], record.get("date", ""), " ".join(record.get("cves", [])), "", "", "", "",
                     "판정 전", "", "", "", "", "", "", ""])
     return ("﻿" + out.getvalue()).encode("utf-8")
+
+
+def host_of(result, hosts_by_asset):
+    """Which imported system an assessment result belongs to, or None for this server, manual and review-only rows."""
+    host = hosts_by_asset.get(result.get("asset_id"))
+    if host:
+        return host
+    if result.get("source") == "import" or str(result.get("asset_id", "")).startswith("import-"):
+        return str(result.get("location", "")).split(" · ")[0].strip() or None
+    return None
+
+
+def cell_state(items, assessed_at, imported_at):
+    """Summarize one advisory × system cell. States, worst first:
+    stale (imported after the last assessment), open, done, safe, none (no matching product)."""
+    counts = {"affected": 0, "review": 0, "patched": 0, "not_affected": 0, "open": 0, "in_progress": 0, "done": 0}
+    for it in items:
+        counts[it["status"]] += 1
+        if it["status"] in ("affected", "review"):
+            action = it["action"]
+            if action in ("done", "exception"):
+                counts["done"] += 1
+            else:
+                counts["open"] += 1
+                counts["in_progress"] += action == "in_progress"
+    if imported_at and assessed_at and imported_at > assessed_at:
+        state = "stale"
+    elif counts["open"]:
+        state = "open"
+    elif counts["done"]:
+        state = "done"
+    elif items:
+        state = "safe"
+    else:
+        state = "none"
+    return {"state": state, **counts}
+
+
+def posture():
+    """Action status of every advisory on every imported system (the asset security view)."""
+    inventory = assets.load()
+    imports = inventory.get("imports") or []
+    hosts_by_asset = {a["id"]: (a.get("detail") or {}).get("host") for a in inventory.get("assets", [])
+                      if a.get("source") == "import"}
+    asset_counts = {}
+    for host in hosts_by_asset.values():
+        asset_counts[host] = asset_counts.get(host, 0) + 1
+    systems = [{"host": x["host"], "os": x.get("os", ""), "manager": x.get("manager", ""),
+                "imported_at": x.get("imported_at"), "packages": x.get("packages", 0),
+                "assets": asset_counts.get(x["host"], 0)} for x in imports]
+    imported_at = {s["host"]: s["imported_at"] for s in systems}
+    advisories, cells = [], {}
+    records = []
+    if ADV_DIR.exists():
+        for p in ADV_DIR.glob("*.json"):
+            try:
+                records.append(json.loads(p.read_text(encoding="utf-8")))
+            except (ValueError, OSError):
+                continue
+    records.sort(key=lambda r: (r.get("date") or "", r.get("created_at") or ""), reverse=True)
+    for record in records:
+        a = record.get("assessment") or {}
+        assessed = a.get("assessed_at")
+        statuses = record.get("statuses") or {}
+        grouped, common = {}, []
+        for r in a.get("results") or []:
+            key = adv.result_key(r)
+            st = statuses.get(key) or {}
+            item = {"key": key, "product_label": r.get("product_label", ""), "location": r.get("location", ""),
+                    "version": r.get("version", ""), "target": r.get("target", ""), "status": r["status"],
+                    "reason": r.get("reason", ""), "action": st.get("status", ""), "note": st.get("note", ""),
+                    "updated_at": st.get("updated_at", ""), "by": st.get("by") or ""}
+            host = host_of(r, hosts_by_asset)
+            if host:
+                grouped.setdefault(host, []).append(item)
+            elif r.get("asset_id", "").startswith("review-only-"):
+                common.append(item)
+        row = {"id": record["id"], "title": record.get("title", ""), "date": record.get("date", ""),
+               "cves": len(record.get("cves", [])), "confirmed": bool(record.get("confirmed")),
+               "assessed_at": assessed, "common": common,
+               "products": [p.get("label") or adv.KNOWN_PRODUCTS.get(p.get("key"), (p.get("key") or "",))[0]
+                            for p in record.get("products") or [] if p.get("key")][:8]}
+        advisories.append(row)
+        if not assessed:
+            continue
+        cells[record["id"]] = {s["host"]: {**cell_state(grouped.get(s["host"], []), assessed, imported_at[s["host"]]),
+                                           "items": grouped.get(s["host"], [])} for s in systems}
+    return {"systems": systems, "advisories": advisories, "cells": cells,
+            "action_labels": ACTION_STATUSES, "result_labels": adv.STATUS_LABELS}

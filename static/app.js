@@ -73,7 +73,7 @@ function markdownToHTML(value) {
 
 const ACTIVE = new Set(['queued', 'running', 'analyzing']);
 // privacy와 ai는 예전 점검 기록의 이름으로만 쓴다
-const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', advisory:'보안권고 대응', users:'사용자 관리', settings:'설정'};
+const labels = {source:'소스코드 점검', web:'웹 점검', privacy:'개인정보 노출 점검', ai:'AI·MCP 점검', advisory:'보안권고 대응', posture:'자산보안관리', users:'사용자 관리', settings:'설정'};
 const checkCoverage = {
   'implementing-semgrep-for-custom-sast-rules': ['SQL 문자열 보간', 'shell=True 명령 실행', 'JWT 서명 검증 비활성화', 'TLS 인증서 검증 비활성화', 'eval 동적 코드 실행', 'HTML 직접 삽입', 'React raw HTML 삽입', 'Node TLS 검증 비활성화'],
   'implementing-secret-scanning-with-gitleaks': ['API 키·토큰·비밀번호 패턴', '개인키와 인증서 비밀정보', '현재 소스 파일', '선택 시 Git 커밋 이력'],
@@ -178,7 +178,8 @@ function setView(view) {
     if (el.matches('.tab,.nav-item')) el.setAttribute('aria-current', el.dataset.view === view ? 'page' : 'false');
   });
   $('breadcrumb-title').textContent = labels[view];
-  $('scan-workspace').classList.toggle('hidden', ['settings','advisory','users'].includes(view));
+  $('scan-workspace').classList.toggle('hidden', ['settings','advisory','posture','users'].includes(view));
+  $('posture-view').classList.toggle('hidden', view !== 'posture');
   $('settings-view').classList.toggle('hidden', view !== 'settings');
   $('advisory-view').classList.toggle('hidden', view !== 'advisory');
   $('users-view').classList.toggle('hidden', view !== 'users');
@@ -186,6 +187,12 @@ function setView(view) {
     $('page-title').textContent = '누가 무엇을 할 수 있는지 관리하세요.';
     $('page-description').textContent = '계정과 역할을 관리하고, 로그인과 변경 작업의 감사 기록을 확인합니다.';
     usersOpen();
+    return;
+  }
+  if (view === 'posture') {
+    $('page-title').textContent = '보유 시스템의 보안권고 조치를 한눈에.';
+    $('page-description').textContent = '가져온 서버마다 보안권고문별 판정과 조치 상태를 모아 보고, 남은 조치를 바로 처리합니다.';
+    postureOpen();
     return;
   }
   if (view === 'advisory') {

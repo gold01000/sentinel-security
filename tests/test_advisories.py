@@ -292,6 +292,49 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             svc.load(record["id"])
 
+    def test_duplicates_and_merge(self):
+        first = svc.create({"name": "multi.txt", "text": MULTI})
+        again = svc.create({"name": "multi-copy.txt", "text": MULTI.replace("\n", "\n  ")})  # same text, other spacing
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["id"], first["id"])
+        # Records created before fingerprints existed: copies with new ids and no fingerprint field.
+        copies = []
+        for i in range(2):
+            rec = svc.load(first["id"])
+            rec.pop("fingerprint", None)
+            rec.update(id=f"{i + 1:024x}", created_at=f"2026-01-0{i + 1}T00:00:00+00:00")
+            copies.append(svc.save(rec)["id"])
+        svc.update(first["id"], {"confirmed": True})
+        assets.add_manual([{"name": "중복 GitLab", "key": "gitlab", "version": "1.0.0", "location": "10.0.0.30"}])
+        svc.assess(first["id"], collect=False)
+        rec = svc.load(copies[0])
+        rec["statuses"] = {"x|gitlab": {"status": "done", "note": "옛 기록", "updated_at": "2026-01-02T00:00:00+00:00"}}
+        rec["actions"] = [dict(a, done=True) for a in rec.get("actions", [])]
+        svc.save(rec)
+        group = next(g for g in svc.duplicate_groups() if first["id"] in [m["id"] for m in g["members"]])
+        self.assertEqual(len(group["members"]), 3)
+        self.assertEqual(group["keep"], copies[0])  # most manual action records wins
+        self.assertEqual(next(r for r in svc.list_all() if r["id"] == first["id"])["duplicates"], 2)
+        self.assertEqual(len(svc.detail(first["id"])["duplicates"]), 2)
+        with self.assertRaises(ValueError):
+            svc.merge(first["id"], [first["id"]])
+        kept = svc.merge(first["id"], copies, actor="admin")
+        self.assertEqual(kept["statuses"]["x|gitlab"]["note"], "옛 기록")
+        self.assertTrue(all(a["done"] for a in kept.get("actions", [])))
+        self.assertEqual(len(kept["merged"]), 2)
+        for c in copies:
+            with self.assertRaises(KeyError):
+                svc.load(c)
+            self.assertTrue((svc.MERGED_DIR / (c + ".json")).exists())
+        self.assertFalse(any(first["id"] in [m["id"] for m in g["members"]] for g in svc.duplicate_groups()))
+        # A revision (different text, same date and CVEs) is only flagged as similar.
+        revised = svc.create({"name": "rev.txt", "text": MULTI + "\n[개정] 패치 버전 정정\n"})
+        self.assertNotIn("duplicate", revised)
+        self.assertEqual([r["id"] for r in svc.detail(revised["id"])["similar"]], [first["id"]])
+        with self.assertRaises(ValueError):
+            svc.merge(first["id"], [revised["id"]])
+        svc.delete(revised["id"]); svc.delete(first["id"])
+
     def test_validation(self):
         with self.assertRaises(KeyError):
             svc.load("../../etc/passwd")
@@ -347,6 +390,9 @@ WINDOWS = ("\ufeff# host: WIN-APP01\n# os: Microsoft Windows Server 2022 Standar
            "dll\tC:\\Program Files (x86)\\Old Tool\\ssleay32.dll\t1.0.2.26\n"
            "dll\tC:\\Program Files\\Foo\\libsslhelper.dll\t1.0\n"
            "ssh\tOpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2\tC:\\Windows\\System32\\OpenSSH\\ssh.exe\tRunning\n"
+           "dll\tC:\\Program Files\\AhnLab\\Safe\\libssl-1_1-x64.dll\t3.1.102\t3.1.102.7\n"
+           "dll\tC:\\Program Files\\Geni\\libssl-1_1.dll\t3.0.0.1\t1.1.1.20\n"
+           "# skipped: 3 folders (access denied)\n"
            "garbage line\n")
 
 NVIDIA = (pathlib.Path(__file__).with_name("nvidia_advisory.txt")).read_text(encoding="utf-8")
@@ -456,7 +502,10 @@ class InventoryTests(unittest.TestCase):
         data = assets.import_inventory(WINDOWS, "", "packages-WIN-APP01.txt")
         mine = {(a["key"], a["version"]): a for a in data["assets"] if (a.get("detail") or {}).get("host") == "WIN-APP01"}
         self.assertEqual(set(mine), {("git", "2.44.0"), ("python", "3.12.1"), ("postgresql", "16.2"), ("tomcat", "9.0.85"),
-                                     ("openssl", "3.5.2"), ("openssl", "1.0.2z"), ("openssh", "9.5p1")})
+                                     ("openssl", "3.5.2"), ("openssl", "1.0.2z"), ("openssl", "1.1.1t"),
+                                     ("openssh", "9.5p1")})
+        self.assertEqual(assets.dll_series("libssl-1_1-x64.dll"), ("1.1",))
+        self.assertEqual(assets.dll_version("libcrypto-3-x64.dll", ["3.5.2", ""]), "3.5.2")
         dll = mine[("openssl", "3.5.2")]
         self.assertEqual((dll["detail"]["program"], dll["distro"]), ("Acme Viewer", False))
         self.assertIn("Acme Viewer에 포함된 OpenSSL", dll["location"])
@@ -464,7 +513,8 @@ class InventoryTests(unittest.TestCase):
         ssh = mine[("openssh", "9.5p1")]
         self.assertTrue(ssh["detail"]["inbox"] and ssh["distro"])
         summary = next(x for x in data["imports"] if x["host"] == "WIN-APP01")
-        self.assertEqual((summary["manager"], summary["matched"], summary["ignored"]), ("windows", 7, 1))
+        self.assertEqual((summary["manager"], summary["matched"], summary["ignored"]), ("windows", 8, 1))
+        self.assertEqual(summary["unverified"], ["AhnLab (libssl-1_1-x64.dll 3.1.102 / 3.1.102.7)"])
         self.assertIn("Windows Server 2022", summary["os"])
         ids = {a["id"] for a in mine.values()}
         again = assets.import_inventory(WINDOWS, "WIN-APP01")
@@ -479,6 +529,28 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(any("apt-get" in s or "dnf" in s for s in bundled["plan"]))
         self.assertEqual(results["1.0.2z"]["status"], "affected")  # FileVersion 1.0.2.26 = 1.0.2z, below 1.0.2zt
         assets.delete_import("WIN-APP01")
+
+    def test_posture_per_system(self):
+        assets.import_inventory(WINDOWS, "WIN-POS")
+        record = svc.create({"name": "openssl.txt", "text": OPENSSL})
+        record = svc.update(record["id"], {"confirmed": True})
+        svc.assess(record["id"], collect=False)
+        view = svc.posture()
+        self.assertIn("WIN-POS", [s["host"] for s in view["systems"]])
+        cell = view["cells"][record["id"]]["WIN-POS"]
+        self.assertEqual(cell["state"], "open")
+        self.assertTrue(cell["items"] and all(i["location"].startswith("WIN-POS") for i in cell["items"]))
+        self.assertEqual(cell["open"], sum(1 for i in cell["items"] if i["status"] in ("affected", "review")))
+        for item in cell["items"]:
+            if item["status"] in ("affected", "review"):
+                svc.set_status(record["id"], {"key": item["key"], "status": "exception", "note": "미운영"})
+        self.assertEqual(svc.posture()["cells"][record["id"]]["WIN-POS"]["state"], "done")
+        with mock.patch.object(assets, "now", return_value="9999-01-01T00:00:00+00:00"):
+            assets.import_inventory(WINDOWS, "WIN-POS")  # list re-imported after the assessment
+        self.assertEqual(svc.posture()["cells"][record["id"]]["WIN-POS"]["state"], "stale")
+        self.assertEqual(svc.cell_state([], "2026-01-01", "2025-01-01")["state"], "none")
+        svc.delete(record["id"])
+        assets.delete_import("WIN-POS")
 
     def test_nvidia_inventory(self):
         self.assertEqual(assets.nvidia_windows_version("32.0.15.8278"), "582.78")

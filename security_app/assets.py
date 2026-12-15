@@ -398,6 +398,30 @@ def windows_version(raw, openssl=False):
     return version
 
 
+def dll_series(name):
+    """OpenSSL line implied by a DLL name: libssl-1_1 → ('1.1',), libcrypto-3 → ('3',), ssleay32 → ('0', '1.0')."""
+    n = name.lower()
+    if n in ("ssleay32.dll", "libeay32.dll"):
+        return ("0", "1.0")
+    m = re.match(r"lib(?:ssl|crypto)-(\d+)(?:_(\d+))?", n)
+    return (m.group(1) + (f".{m.group(2)}" if m.group(2) else ""),) if m else ()
+
+
+def dll_version(name, raws):
+    """Pick the version string that matches the DLL's OpenSSL line.
+
+    Vendors sometimes stamp their own product version on a bundled OpenSSL DLL (AhnLab ships
+    libssl-1_1-x64.dll as 3.1.102). Such a number says nothing about OpenSSL, so it is rejected.
+    Returns '' when no candidate fits.
+    """
+    series = dll_series(name)
+    for raw in raws:
+        version = windows_version(raw, openssl=True)
+        if version and (not series or any(version == x or version.startswith(x + ".") for x in series)):
+            return version
+    return ""
+
+
 def nvidia_windows_version(raw):
     """Windows reports NVIDIA drivers as 32.0.15.8278; NVIDIA calls that 582.78 (last five digits)."""
     parts = str(raw or "").strip().split(".")
@@ -419,7 +443,7 @@ def windows_program(path):
 def parse_windows(text):
     """Parse the Windows PowerShell inventory. Returns the same header fields as ``parse_inventory``."""
     info = {"host": "", "kernel": "", "os": "", "manager": "windows", "apps": [], "dlls": [], "ssh": [], "gpus": [],
-            "ignored": 0, "not_installed": 0}
+            "ignored": 0, "not_installed": 0, "unverified": []}
     for raw in text.splitlines():
         line = raw.strip().lstrip("\ufeff")
         if not line:
@@ -437,7 +461,7 @@ def parse_windows(text):
         if kind == "app" and len(parts) >= 3 and parts[1]:
             info["apps"].append((parts[1][:200], parts[2][:80], parts[3][:120] if len(parts) > 3 else ""))
         elif kind == "dll" and len(parts) >= 3 and parts[1]:
-            info["dlls"].append((parts[1][:400], parts[2][:80]))
+            info["dlls"].append((parts[1][:400], parts[2][:80], parts[3][:80] if len(parts) > 3 else ""))
         elif kind == "gpu" and len(parts) >= 3 and parts[1]:
             info["gpus"].append((parts[1][:120], parts[2][:40]))
         elif kind == "ssh" and len(parts) >= 2:
@@ -470,13 +494,17 @@ def windows_assets(info, host):
                     {"kind": "app", "display_name": name, "publisher": publisher})
                 break
     dlls = 0
-    for path, raw_version in info["dlls"]:
+    for path, *raws in info["dlls"]:
         name = PureWindowsPath(path).name
         if not OPENSSL_DLL_RE.match(name) or dlls >= MAX_WINDOWS_DLLS:
             continue
-        version = windows_version(raw_version, openssl=True)
+        version = dll_version(name, raws)
         folder = str(PureWindowsPath(path).parent)
         program = windows_program(path)
+        if not version:
+            if any(raws) and len(info.setdefault("unverified", [])) < 50:
+                info["unverified"].append(f"{program} ({name} {' / '.join(x for x in raws if x)})")
+            continue
         before = len(found)
         add("openssl", version, folder, f"{host} · {program}에 포함된 OpenSSL ({name})",
             {"kind": "dll", "path": path, "folder": folder, "program": program})
@@ -568,7 +596,8 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
             a["id"] = a["id"][:100] + "-" + hashlib.sha256(label.encode()).hexdigest()[:10]
     summary = {"host": host, "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
                "kernel": kernel[:80], "manager": manager or "", "packages": len(info["packages"]),
-               "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"]}
+               "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"],
+               "unverified": info.get("unverified", [])}
     with LOCK:
         data = load()
         imports = [x for x in data.get("imports", []) if x.get("host") != host]

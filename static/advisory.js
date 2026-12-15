@@ -37,8 +37,12 @@ function renderAdvList() {
     const s = a.summary;
     const status = !a.confirmed ? '<span class="badge medium">확인 필요</span>' : !s ? '<span class="badge info">판정 전</span>'
       : s.open ? `<span class="badge high">미조치 ${s.open}</span>` : '<span class="badge ready">조치 완료</span>';
-    return `<button class="adv-item${adv.current && adv.current.id === a.id ? ' selected' : ''}" data-adv-id="${escapeHTML(a.id)}"><div><strong>${escapeHTML(a.title)}</strong><small>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves}개${a.warnings ? ` · 경고 ${a.warnings}` : ''}</small></div>${status}</button>`;
+    const dup = a.duplicates ? `<span class="badge medium" title="같은 원문이 ${a.duplicates + 1}번 등록되었습니다">중복 ${a.duplicates + 1}</span>` : '';
+    return `<button class="adv-item${adv.current && adv.current.id === a.id ? ' selected' : ''}" data-adv-id="${escapeHTML(a.id)}"><div><strong>${escapeHTML(a.title)}</strong><small>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves}개${a.warnings ? ` · 경고 ${a.warnings}` : ''}</small></div><div class="adv-item-badges">${dup}${status}</div></button>`;
   }).join('');
+  const groups = new Set(adv.list.filter((a) => a.duplicates).map((a) => a.title + '|' + a.date)).size;
+  $('adv-dup-bar').classList.toggle('hidden', !groups);
+  $('adv-dup-bar').innerHTML = groups ? `<span>같은 권고문이 여러 번 등록되어 있습니다.</span><button class="button secondary adv-small" data-dup-open="1">중복 정리</button>` : '';
 }
 
 function renderAssets() {
@@ -80,6 +84,33 @@ function resultRows(a) {
   }).join('') + '</tbody></table></div>';
 }
 
+function relatedHTML(a) {
+  const link = (r) => `<button class="text-button" data-adv-id="${escapeHTML(r.id)}">${escapeHTML(r.title)} · ${escapeHTML(r.created_at ? new Date(r.created_at).toLocaleString('ko-KR') : '')} 등록</button>`;
+  const dup = (a.duplicates || []).length ? `<div class="result-warning"><strong>같은 원문이 ${a.duplicates.length}번 더 등록되어 있습니다.</strong> 판정과 조치 기록이 나뉘지 않도록 <button class="text-button" data-min-role="admin" data-dup-open="1">중복 정리</button>에서 하나로 합치세요.<br>${a.duplicates.map(link).join('<br>')}</div>` : '';
+  const similar = (a.similar || []).length ? `<div class="result-warning"><strong>날짜와 CVE가 같은 다른 권고문이 있습니다.</strong> 원문이 달라 자동으로 합치지 않습니다. 개정판인지 확인하세요.<br>${a.similar.map(link).join('<br>')}</div>` : '';
+  return dup + similar;
+}
+
+async function openDuplicates() {
+  const data = await api('/api/advisories/duplicates');
+  adv.dupGroups = data.groups; adv.current = null; renderAdvList(); renderDuplicates();
+}
+
+function renderDuplicates() {
+  const box = $('adv-detail');
+  const groups = adv.dupGroups || [];
+  const when = (t) => (t ? new Date(t).toLocaleString('ko-KR') : '-');
+  const body = groups.map((g, gi) => {
+    const rows = g.members.map((m) => `<tr><td><input type="radio" name="dup-keep-${gi}" value="${escapeHTML(m.id)}"${m.id === g.keep ? ' checked' : ''} aria-label="이 권고문 남기기"></td><td class="adv-wrap"><button class="text-button" data-adv-id="${escapeHTML(m.id)}">${escapeHTML(when(m.created_at))}</button><small>${escapeHTML(m.created_by || '')} · ${escapeHTML(m.id.slice(0, 8))}</small></td><td>${g.variants > 1 ? `<span class="badge ${m.variant === 'A' ? 'low' : 'medium'}">추출 ${m.variant}</span> ` : ''}제품 ${m.products} · 버전 행 ${m.rows}</td><td>${m.confirmed ? '<span class="badge ready">확인 완료</span>' : '<span class="badge medium">확인 전</span>'}</td><td>${escapeHTML(m.assessed_at ? when(m.assessed_at) : '판정 전')}</td><td>조치 기록 ${m.statuses}${m.actions_done ? ` · 조치사항 체크 ${m.actions_done}` : ''}</td></tr>`).join('');
+    const diff = g.variants > 1 ? `<p class="result-warning">추출 결과가 ${g.variants}가지로 다릅니다(추출 A·B…). 남길 권고문의 추출 결과만 유지되니, 원문과 맞는 쪽을 열어 확인한 뒤 고르세요. 병합 후에는 재판정하세요.</p>` : '';
+    return `<section class="adv-section"><div class="adv-section-head"><h2>${escapeHTML(g.title)}</h2><span class="subtle-label">${escapeHTML(g.date || '')} · ${g.members.length}건</span></div>${diff}
+      <div class="result-table-wrap"><table class="result-table adv-table"><thead><tr><th>남길 것</th><th>등록 시각</th><th>추출 결과</th><th>확인</th><th>판정</th><th>조치 기록</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="adv-buttons"><button class="button primary" data-min-role="admin" data-dup-merge="${gi}">선택한 권고문으로 병합</button><span class="field-hint">나머지 ${g.members.length - 1}건의 조치 상태·메모와 조치사항 체크를 옮기고 삭제합니다. 삭제한 권고문은 서버의 advisories-merged 폴더에 보관합니다.</span></div></section>`;
+  }).join('');
+  box.innerHTML = `<div class="job-banner"><div class="job-status-icon">⧉</div><div><h3>중복 권고문 정리</h3><p>원문이 같은 권고문끼리 묶었습니다. 기본 선택은 조치 기록이 많고, 확인 완료되었고, 최근에 판정한 권고문입니다.</p></div></div>`
+    + (body || '<div class="empty-results"><h3>중복 권고문이 없습니다.</h3></div>');
+}
+
 function renderAdvDetail() {
   const box = $('adv-detail');
   const a = adv.current;
@@ -101,6 +132,7 @@ function renderAdvDetail() {
   box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▤</div><div><h3>${escapeHTML(a.title)}</h3><p>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves.length}개 · ${escapeHTML(a.source_name || '')}</p></div><div class="result-actions"><a class="button secondary" href="/api/advisories/${encodeURIComponent(a.id)}/report.csv">이행 현황 CSV</a><button class="button danger" data-min-role="admin" id="adv-delete">삭제</button></div></div>
   ${sev ? `<div class="check-grid">${sev}</div>` : ''}
   ${warnings ? `<div class="result-warning"><strong>권고문 확인 필요</strong><ul class="adv-warnings">${warnings}</ul></div>` : ''}
+  ${relatedHTML(a)}
   ${a.confirmed ? judgeHTML + `<details class="api-details adv-collapsed"><summary>03 추출 결과 (확인 완료) <span>수정하려면 펼치기</span></summary>${editorHTML}</details>` : editorHTML + judgeHTML}
   ${actions ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">05</span><h2>권고문 조치사항</h2></div>${actions}</section>` : ''}
   ${refs ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">06</span><h2>참고 자료</h2></div><ul class="adv-refs">${refs}</ul></section>` : ''}
@@ -146,7 +178,8 @@ async function uploadAdvisory(file) {
   $('adv-upload-status').textContent = `${file.name} 분석 중…`;
   const data = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1] || ''); r.onerror = () => reject(new Error('파일을 읽지 못했습니다.')); r.readAsDataURL(file); });
   const created = await api('/api/advisories', {name: file.name, data});
-  $('adv-upload-status').textContent = `${file.name} 등록 완료 · 추출 결과를 확인하세요.`;
+  $('adv-upload-status').textContent = created.duplicate ? `${file.name}: 이미 등록된 권고문이라 기존 권고문을 엽니다.` : `${file.name} 등록 완료 · 추출 결과를 확인하세요.`;
+  if (created.duplicate) toast('이미 등록된 권고문입니다. 기존 권고문을 엽니다.');
   adv.current = created; await advisoryOpen();
 }
 
@@ -158,6 +191,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const text = $('adv-paste').value.trim();
     if (!text) return toast('권고문 본문을 붙여 넣으세요.', true);
     adv.current = await api('/api/advisories', {name: '붙여 넣은 권고문', text});
+    if (adv.current.duplicate) toast('이미 등록된 권고문입니다. 기존 권고문을 엽니다.');
     $('adv-paste').value = ''; await advisoryOpen();
   }));
   $('asset-collect').addEventListener('click', () => advRun(async () => { $('asset-summary').textContent = '수집 중…'; adv.assets = await api('/api/assets/collect', {}); renderAssets(); toast('이 서버와 Docker 자산을 수집했습니다.'); }));
@@ -173,7 +207,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       adv.assets = await api('/api/assets/inventory', {name: f.name, host: $('inv-host').value.trim(), text: await readInventory(f)});
       const last = (adv.assets.imports || []).reduce((a, b) => (!a || b.imported_at > a.imported_at ? b : a), null);
-      $('inv-status').textContent = last ? `${last.host}: ${last.manager === 'windows' ? '항목' : '패키지'} ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '') : '';
+      $('inv-status').textContent = last ? `${last.host}: ${last.manager === 'windows' ? '항목' : '패키지'} ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '')
+        + ((last.unverified || []).length ? ` · OpenSSL 버전을 확인할 수 없는 DLL ${last.unverified.length}개(제조사 버전만 기록됨, 판정 제외): ${last.unverified.join(', ')}` : '') : '';
       $('inv-host').value = ''; renderAssets(); toast('패키지 목록을 가져왔습니다. 권고문에서 [등록 자산으로만 판정]을 누르세요.');
     } catch (err) { $('inv-status').textContent = 'TXT, 최대 8 MB'; throw err; }
   }));
@@ -191,6 +226,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     const del = t.closest('[data-asset-delete]');
     if (del) return advRun(async () => { adv.assets = await api('/api/assets/delete', {id: del.dataset.assetDelete}); renderAssets(); });
+    if (t.closest('[data-dup-open]')) return advRun(openDuplicates);
+    const merge = t.closest('[data-dup-merge]');
+    if (merge) return advRun(async () => {
+      const g = adv.dupGroups[+merge.dataset.dupMerge];
+      const keep = (view.querySelector(`input[name="dup-keep-${merge.dataset.dupMerge}"]:checked`) || {}).value;
+      if (!g || !keep) return;
+      if (merge.dataset.confirm !== '1') { merge.dataset.confirm = '1'; merge.textContent = `한 번 더 누르면 ${g.members.length - 1}건 병합`; return; }
+      const remove = g.members.map((m) => m.id).filter((id) => id !== keep);
+      adv.current = await api('/api/advisories/merge', {keep, remove});
+      adv.dupGroups = null; await advisoryOpen(); toast(`${remove.length}건을 병합했습니다.` + (g.variants > 1 ? ' 추출 결과를 확인하고 재판정하세요.' : ''));
+    });
     if (!adv.current) return;
     if (t.closest('[data-row-add]')) { const p = readProducts(); p[+t.closest('[data-row-add]').dataset.rowAdd].rows.push({label: '', affected: '', fixed: ''}); adv.current.products = p; return renderAdvDetail(); }
     if (t.closest('[data-row-remove]')) { const [pi, ri] = t.closest('[data-row-remove]').dataset.rowRemove.split(':').map(Number); const p = readProducts(); p[pi].rows.splice(ri, 1); adv.current.products = p; return renderAdvDetail(); }
