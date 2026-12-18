@@ -10,7 +10,7 @@ async function advisoryOpen() {
     const [data, assetData] = await Promise.all([api('/api/advisories'), api('/api/assets')]);
     Object.assign(adv, {list: data.advisories, products: data.products, resultLabels: data.result_labels,
       actionLabels: data.action_labels, pdf: data.pdf, assets: assetData, loaded: true});
-    $('adv-pdf-hint').textContent = adv.pdf ? 'PDF(텍스트 PDF)·TXT, 최대 20 MB' : 'PDF 추출 도구(pdftotext)가 없어 TXT 또는 붙여 넣기만 지원합니다.';
+    $('adv-pdf-hint').textContent = adv.pdf ? 'PDF(텍스트 PDF)·HWPX·TXT, 최대 20 MB' : 'PDF 추출 도구(pdftotext)가 없어 HWPX·TXT 또는 붙여 넣기만 지원합니다.';
     renderAdvList(); renderAssets(); fillProductSelect($('asset-key'), '');
     if (adv.current) await selectAdvisory(adv.current.id); else renderAdvDetail();
   } catch (e) { toast(e.message, true); }
@@ -114,7 +114,7 @@ function renderDuplicates() {
 function renderAdvDetail() {
   const box = $('adv-detail');
   const a = adv.current;
-  if (!a) { box.innerHTML = '<div class="empty-results"><div class="empty-icon">▤</div><h3>권고문을 등록하거나 선택하세요</h3><p>KISA·NCSC 보안권고문 PDF에서 CVE, 제품, 영향·패치 버전을 추출하고<br>이 서버와 등록한 자산에 해당하는지 판정합니다.</p></div>'; return; }
+  if (!a) { box.innerHTML = '<div class="empty-results"><div class="empty-icon">▤</div><h3>권고문을 등록하거나 선택하세요</h3><p>KISA·NCSC 보안권고문(PDF)·보안동향(HWPX)에서 CVE, 제품, 영향·패치 버전을 추출하고<br>이 서버와 등록한 자산에 해당하는지 판정합니다.</p></div>'; return; }
   const sev = Object.entries(a.severity || {}).slice(0, 6).map(([c, s]) => `<span class="check-chip">${escapeHTML(c)} · ${escapeHTML(s)}</span>`).join('');
   const warnings = (a.warnings || []).map((w) => `<li class="${w.level}">${escapeHTML(w.message)}</li>`).join('');
   const s = a.assessment && a.assessment.summary;

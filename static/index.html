@@ -89,7 +89,7 @@
             <div class="adv-side">
               <section class="card"><div class="card-heading"><div><span class="section-number">01</span><h2>권고문 등록</h2></div><span class="subtle-label">ADVISORY</span></div>
                 <div class="settings-body">
-                  <label class="upload-zone adv-upload" for="adv-file" data-min-role="operator"><span class="upload-icon">↑</span><strong>보안권고문 PDF 선택</strong><span id="adv-pdf-hint">PDF(텍스트 PDF)·TXT, 최대 20 MB</span><input type="file" id="adv-file" accept=".pdf,.txt,application/pdf,text/plain" class="visually-hidden"></label>
+                  <label class="upload-zone adv-upload" for="adv-file" data-min-role="operator"><span class="upload-icon">↑</span><strong>보안권고문 PDF·HWPX 선택</strong><span id="adv-pdf-hint">PDF(텍스트 PDF)·HWPX·TXT, 최대 20 MB</span><input type="file" id="adv-file" accept=".pdf,.hwpx,.txt,application/pdf,application/hwp+zip,text/plain" class="visually-hidden"></label>
                   <div id="adv-upload-status" class="field-hint" role="status"></div>
                   <details class="api-details" data-min-role="operator"><summary>본문 붙여 넣기 <span>PDF가 없을 때</span></summary><div class="details-body"><textarea id="adv-paste" rows="6" placeholder="권고문 본문을 붙여 넣으세요."></textarea><button class="button secondary" id="adv-paste-submit">본문으로 등록</button></div></details>
                   <p class="field-hint">배포 추적 워터마크(수신자 ID·IP·이름)는 제거하고 저장합니다. 원본 파일은 보관하지 않습니다.</p>
@@ -136,6 +136,19 @@ if ($skipped) { $out += &quot;# skipped: $skipped folders (access denied)&quot; 
 foreach ($g in Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like &#x27;*NVIDIA*&#x27; }) {
   $out += &quot;gpu`t$($g.Name)`t$($g.DriverVersion)&quot;
 }
+$cv = Get-ItemProperty &#x27;HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion&#x27;
+$build = if ($cv.CurrentMajorVersionNumber) { &quot;$($cv.CurrentMajorVersionNumber).$($cv.CurrentMinorVersionNumber).$($cv.CurrentBuildNumber)&quot; } else { $os.Version }
+$rel = if ($cv.DisplayVersion) { $cv.DisplayVersion } else { $cv.ReleaseId }
+$out += &quot;winos`t$build.$($cv.UBR)`t$rel`t$($os.Caption)`t$($cv.InstallationType)&quot;
+$ndp = Get-ItemProperty &#x27;HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full&#x27; -ErrorAction SilentlyContinue
+$fw = if (Test-Path &quot;$env:windir\Microsoft.NET\Framework64&quot;) { &quot;$env:windir\Microsoft.NET\Framework64&quot; } else { &quot;$env:windir\Microsoft.NET\Framework&quot; }
+$web = foreach ($v in &#x27;v2.0.50727&#x27;, &#x27;v4.0.30319&#x27;) { $p = &quot;$fw\$v\System.Web.dll&quot;; if (Test-Path $p) { [System.Diagnostics.FileVersionInfo]::GetVersionInfo($p).FileVersion } else { &#x27;&#x27; } }
+$iis = (Get-Service W3SVC -ErrorAction SilentlyContinue).Status
+$out += &quot;netfx`t$($ndp.Release)`t$($web[0])`t$($web[1])`t$iis&quot;
+$inet = Get-ItemProperty &#x27;HKLM:\SOFTWARE\Microsoft\InetStp&#x27; -ErrorAction SilentlyContinue
+$comp = Get-ItemProperty &#x27;HKLM:\SOFTWARE\Microsoft\InetStp\Components&#x27; -ErrorAction SilentlyContinue
+$asp = foreach ($n in &#x27;ASPNET45&#x27;, &#x27;ASPNET&#x27;) { if ($comp) { [int]($comp.$n -eq 1) } else { &#x27;&#x27; } }
+$out += &quot;iis`t$(if ($inet) { &quot;$($inet.MajorVersion).$($inet.MinorVersion)&quot; })`t$($asp[0])`t$($asp[1])&quot;
 $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
 if ($ssh) {
   $ver = (&amp; $ssh.Source -V 2&gt;&amp;1 | ForEach-Object { &quot;$_&quot; }) -join &#x27; &#x27;
@@ -144,7 +157,7 @@ if ($ssh) {
 }
 $out | Out-File -Encoding utf8 &quot;packages-$env:COMPUTERNAME.txt&quot;
 &quot;저장: $(Resolve-Path &quot;packages-$env:COMPUTERNAME.txt&quot;) (권한이 없어 건너뛴 폴더 $skipped개)&quot;</code></pre><button class="text-button" data-copy="inv-cmd-win">명령 복사</button>
-                    <p class="field-hint">설치 프로그램 목록(Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js, Python, Jenkins, Redis), Program Files 안의 OpenSSL DLL 파일 버전, NVIDIA GPU 드라이버 버전, OpenSSH 버전을 읽습니다. 관리자 권한은 필요 없으며, 권한이 없는 폴더는 오류 없이 건너뛰고 개수만 알려 줍니다. 관리자 PowerShell로 실행하면 더 많은 폴더를 확인합니다. 프로그램 안에 들어 있는 OpenSSL은 해당 프로그램 이름으로 표시됩니다. Windows 자체 보안 업데이트(KB)는 판정하지 않습니다.</p>
+                    <p class="field-hint">설치 프로그램 목록(Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js, Python, Jenkins, Redis), Program Files 안의 OpenSSL DLL 파일 버전, NVIDIA GPU 드라이버 버전, Windows 빌드(UBR 포함), .NET Framework(ASP.NET System.Web.dll) 버전, IIS 버전과 ASP.NET 기능 설치 여부, OpenSSH 버전을 읽습니다. 관리자 권한은 필요 없으며, 권한이 없는 폴더는 오류 없이 건너뛰고 개수만 알려 줍니다. 관리자 PowerShell로 실행하면 더 많은 폴더를 확인합니다. 프로그램 안에 들어 있는 OpenSSL은 해당 프로그램 이름으로 표시됩니다. Windows 자체 보안 업데이트(KB)는 판정하지 않습니다.</p>
                     <label for="inv-host">서버 이름 <small>비우면 파일의 '# host:' 값을 사용합니다. 같은 이름으로 다시 올리면 바뀐 목록으로 교체합니다.</small></label><input id="inv-host" placeholder="예: 대외 웹서버 web01">
                     <label for="inv-file" class="button secondary">패키지 목록 파일 선택</label><input id="inv-file" type="file" accept=".txt,.log,.lst,.csv,text/plain" hidden>
                     <p id="inv-status" class="field-hint">TXT, 최대 8 MB</p>

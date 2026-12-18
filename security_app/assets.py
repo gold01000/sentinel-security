@@ -364,7 +364,7 @@ def parse_inventory(text):
 #   app  DisplayName  DisplayVersion  Publisher
 #   dll  FullPath     ProductVersion
 #   ssh  "ssh -V" output  ssh.exe path  sshd service status
-WINDOWS_RE = re.compile(r"^\ufeff?(?:#\s*manager\s*[:=]\s*windows\s*$|(?:app|dll|ssh)\t)", re.I | re.M)
+WINDOWS_RE = re.compile(r"^\ufeff?(?:#\s*manager\s*[:=]\s*windows\s*$|(?:app|dll|ssh|netfx|winos|iis)\t)", re.I | re.M)
 # (DisplayName pattern, product, version taken from the name instead of DisplayVersion)
 WINDOWS_APPS = [
     (r"Git(?: version [\d.]+)?", "git", False),
@@ -442,7 +442,7 @@ def windows_program(path):
 
 def parse_windows(text):
     """Parse the Windows PowerShell inventory. Returns the same header fields as ``parse_inventory``."""
-    info = {"host": "", "kernel": "", "os": "", "manager": "windows", "apps": [], "dlls": [], "ssh": [], "gpus": [],
+    info = {"host": "", "kernel": "", "os": "", "manager": "windows", "apps": [], "dlls": [], "ssh": [], "gpus": [], "netfx": [], "winos": [], "iis": [],
             "ignored": 0, "not_installed": 0, "unverified": []}
     for raw in text.splitlines():
         line = raw.strip().lstrip("\ufeff")
@@ -464,13 +464,33 @@ def parse_windows(text):
             info["dlls"].append((parts[1][:400], parts[2][:80], parts[3][:80] if len(parts) > 3 else ""))
         elif kind == "gpu" and len(parts) >= 3 and parts[1]:
             info["gpus"].append((parts[1][:120], parts[2][:40]))
+        elif kind == "winos" and len(parts) >= 2 and parts[1]:
+            info["winos"].append((parts[1][:40], parts[2][:20] if len(parts) > 2 else "",
+                                  parts[3][:120] if len(parts) > 3 else "", parts[4][:40] if len(parts) > 4 else ""))
+        elif kind == "iis" and len(parts) >= 2:
+            info["iis"].append((parts[1][:20], parts[2][:2] if len(parts) > 2 else "", parts[3][:2] if len(parts) > 3 else ""))
+        elif kind == "netfx" and len(parts) >= 4:
+            info["netfx"].append((parts[1][:12], parts[2][:80], parts[3][:80], parts[4][:20] if len(parts) > 4 else ""))
         elif kind == "ssh" and len(parts) >= 2:
             info["ssh"].append((parts[1][:200], parts[2][:400] if len(parts) > 2 else "",
                                 parts[3][:40] if len(parts) > 3 else ""))
         else:
             info["ignored"] += 1
-    info["packages"] = info["apps"] + info["dlls"] + info["ssh"] + info["gpus"]
+    info["packages"] = info["apps"] + info["dlls"] + info["ssh"] + info["gpus"] + info["netfx"] + info["winos"] + info["iis"]
     return info
+
+
+# .NET Framework 4.x release keys (HKLM\...\NDP\v4\Full Release), highest first.
+NETFX_RELEASES = [(533320, "4.8.1"), (528040, "4.8"), (461808, "4.7.2"), (461308, "4.7.1"), (460798, "4.7"),
+                  (394802, "4.6.2"), (394254, "4.6.1"), (393295, "4.6"), (379893, "4.5.2"), (378675, "4.5.1"),
+                  (378389, "4.5")]
+
+
+def netfx_version(release):
+    """'533320' → '4.8.1'; '' when unknown."""
+    if not str(release or "").isdigit():
+        return ""
+    return next((name for key, name in NETFX_RELEASES if int(release) >= key), "")
 
 
 def windows_assets(info, host):
@@ -514,6 +534,27 @@ def windows_assets(info, host):
             version = nvidia_windows_version(raw)
             add("nvidia-driver-windows", version, "gpu-" + name, f"{host} · GPU {name}",
                 {"kind": "gpu", "gpu": name, "gpu_line": gpu_line(name), "windows_version": raw})
+    for build, release, caption, installation in info["winos"][:1]:
+        # Build with update revision (UBR): 10.0.26100.10248. Without the UBR the update level is unknown.
+        version = ".".join(re.findall(r"\d+", build)[:4])
+        name = caption or info["os"] or "Windows"
+        add("windows", version, "windows-os", f"{host} · {name}" + (f" {release}" if release else ""),
+            {"kind": "winos", "os": name, "release": release, "installation": installation, "build": build})
+    for release, web2, web4, iis in info["netfx"][:1]:
+        # ASP.NET runs from System.Web.dll: v2.0.50727 for .NET 3.5, v4.0.30319 for .NET 4.x. The installed 4.x
+        # line picks the advisory row for both files (Server 2022 with 4.8.1 has a different 3.5 fix than with 4.8).
+        netfx = netfx_version(release)
+        base = {"kind": "netfx", "netfx": netfx, "release": release, "os": info["os"], "iis": iis}
+        for iis_version, asp45, asp35 in info["iis"][:1]:
+            # '1'/'0' when IIS's component list exists, '' when unknown (no IIS or an older list).
+            base.update(iis_version=iis_version, aspnet45=asp45, aspnet35=asp35)
+        iis_note = f" · IIS {base['iis_version']}" if base.get("iis_version") else ""
+        if web4:
+            add("dotnet-aspnet", windows_version(web4), "dotnet-4", f"{host} · .NET Framework {netfx or '4.x'} (System.Web.dll){iis_note}",
+                {**base, "line": "4", "file": "v4.0.30319\\System.Web.dll", "raw": web4})
+        if web2:
+            add("dotnet-aspnet", windows_version(web2), "dotnet-2", f"{host} · .NET Framework 3.5 (System.Web.dll 2.0){iis_note}",
+                {**base, "line": "2", "file": "v2.0.50727\\System.Web.dll", "raw": web2})
     for output, exe, service in info["ssh"]:
         m = SSH_VERSION_RE.search(output)
         if m:

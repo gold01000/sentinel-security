@@ -12,6 +12,7 @@ import subprocess
 
 from . import advisories as adv
 from . import assets
+from . import hwpx
 from .storage import DATA, LOCK, atomic_json
 
 ADV_DIR = DATA / "advisories"
@@ -70,10 +71,17 @@ def extract_text(raw, name):
         if not text.strip():
             raise ValueError("PDF에서 글자를 추출하지 못했습니다. 스캔 이미지 PDF는 지원하지 않습니다. 본문을 붙여 넣으세요.")
         return text[:MAX_TEXT]
+    if hwpx.is_hwpx(raw):
+        text = hwpx.extract(raw)
+        if not text.strip():
+            raise ValueError("HWPX에서 글자를 찾지 못했습니다.")
+        return text[:MAX_TEXT]
+    if raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ValueError("HWP(이전 한글 형식)는 지원하지 않습니다. 한글에서 '다른 이름으로 저장 → HWPX'로 저장한 뒤 올리세요.")
     try:
         return raw.decode("utf-8-sig")[:MAX_TEXT]
     except UnicodeDecodeError as e:
-        raise ValueError("PDF 또는 UTF-8 텍스트 파일만 지원합니다.") from e
+        raise ValueError("PDF, HWPX 또는 UTF-8 텍스트 파일만 지원합니다.") from e
 
 
 def create(body, actor=None):

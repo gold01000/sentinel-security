@@ -29,6 +29,10 @@ KNOWN_PRODUCTS = {
     "docker": ("Docker Engine", r"\bdocker\b", ["docker"]),
     "jenkins": ("Jenkins", r"jenkins", ["jenkins"]),
     "sudo": ("sudo", r"\bsudo\b", []),
+    # ASP.NET on IIS: advisories give System.Web.dll file versions per Windows Server and installed .NET line.
+    "dotnet-aspnet": (".NET Framework (ASP.NET)", r"ASP\.NET|\.NET\s*Framework", []),
+    # Windows itself, judged by build and update revision (10.0.26100.10248). Last so product names win.
+    "windows": ("Windows 운영체제", r"\bWindows\s*(?:10|11|Server\s*20\d\d)\b|윈도우\s*(?:10|11)\b", []),
     # NVIDIA advisories list Linux and Windows drivers in separate tables with different version lines.
     "nvidia-vgpu": ("NVIDIA vGPU 소프트웨어", r"\bvGPU\b|Virtual\s*GPU", []),
     "nvidia-driver-linux": ("NVIDIA GPU 드라이버 (Linux)", r"GPU\s*Display\s*Driver\s*\(\s*Linux\s*\)", []),
@@ -54,6 +58,11 @@ SEVERITY_RE = re.compile(r"(Critical|High|Medium|Low|긴급|높음|중간|낮음
 SECTION2_RE = re.compile(r"[❷➋②]")
 SECTION_ANY_RE = re.compile(r"^\s*[❶-❿➊-➓①-⑩]")
 TABLE_HEADER_RE = re.compile(r"영향\s?받는\s*버전")
+# Government trend reports (보안동향, HWPX) title the columns "영향 버전"/"취약 버전" and "해결 버전".
+LOOSE_HEADER_RE = re.compile(r"(?:영향|취약)\s*버전")
+# Their sections start with □ (or a ■ that some HWPX fonts map to U+1A1C) instead of ❶.
+HWP_SECTION_RE = re.compile(r"^\s*[□■◼▣\u1a1c]")
+SHORT_DATE_RE = re.compile(r"['‘’]\s?(\d{2})\.\s*(\d{1,2})\.\s*(\d{1,2})\b")
 FIXED_HEADER_RE = re.compile(r"(?:패치|수정|해결)\s*버전")
 # "R580 580.178.04 미만": NVIDIA driver branch before the version.
 BRANCH_CELL_RE = re.compile(r"^R(\d{3})\s+(.+)$")
@@ -206,6 +215,13 @@ def clean_text(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def is_table_header(line):
+    """A version-table header row: '영향받는 버전', or '영향/취약 버전' next to a '해결/패치/수정 버전' column."""
+    if re.match(r"^\s*<.*>\s*$", line):  # a caption such as "< 운영체제 영향 버전 >"
+        return False
+    return bool(TABLE_HEADER_RE.search(line) or (LOOSE_HEADER_RE.search(line) and FIXED_HEADER_RE.search(line)))
+
+
 def split_columns(line):
     cols, pos = [], 0
     for m in re.finditer(r"\S(?:.*?\S)?(?=\s{2,}|$)", line):
@@ -244,14 +260,19 @@ def parse_table_lines(lines, default_label=""):
         else:
             carry = label
 
+    label_until = -1  # cells starting left of this column are labels even when they look like versions
     for line in lines:
-        if TABLE_HEADER_RE.search(line):
-            a = line.find("영향")
+        if is_table_header(line):
+            m = TABLE_HEADER_RE.search(line) or LOOSE_HEADER_RE.search(line)
+            a = m.start()
             fm = FIXED_HEADER_RE.search(line)
             f = fm.start() if fm else -1
             header_pos = (a, f if f > 0 else a + 25)
-            label_cols = [c for c in split_columns(line[:a]) if c[1] not in ("제품", "제품명")
-                          and not re.search(r"CVE|번호|구분|^No\.?$", c[1], re.I)]
+            before = split_columns(line[:a])
+            # A version-named column before the affected one ("NET 버전") holds labels such as "3.5 + 4.8.1".
+            label_until = a if any("버전" in c[1] for c in before) else -1
+            label_cols = [c for c in before if c[1] not in ("제품", "제품명")
+                          and not re.search(r"CVE|번호|구분|취약점|운영체제|버전|^No\.?$", c[1], re.I)]
             if label_cols:
                 default_label = " ".join(c[1] for c in label_cols)
             continue
@@ -262,6 +283,9 @@ def parse_table_lines(lines, default_label=""):
             continue
         label, versions = "", []
         for start, text in cols:
+            if start < label_until - 1 and not CVE_RE.search(text):
+                label = (label + " " + text).strip()
+                continue
             text = version_cell(text)
             if VERSION_CELL_RE.match(text) and ("." in text or re.search("이상|초과|미만|이하", text)):
                 versions.append((start, text))
@@ -368,13 +392,18 @@ def parse_advisory(text, source_name=""):
         record["title"] = re.sub(r"\s+", " ", " ".join(l.strip() for l in lines[:date_idx] if l.strip()))
     else:
         record["title"] = next((l.strip() for l in lines if l.strip()), source_name)
+        short = next((m for l in lines[:40] if (m := SHORT_DATE_RE.search(l))), None)
+        if short:
+            y, m, d = short.groups()
+            record["date"] = f"{2000 + int(y):04d}-{int(m):02d}-{int(d):02d}"
     record["cves"] = list(dict.fromkeys(CVE_RE.findall(text)))
     # The version table lives in the numbered section that holds the "영향받는 버전" header. Advisories number
     # sections differently (➋ in most, ❶ when the summary is a box), so find the header first.
-    header = next((i for i, l in enumerate(lines) if TABLE_HEADER_RE.search(l)), None)
+    header = next((i for i, l in enumerate(lines) if is_table_header(l)), None)
+    section_re = SECTION_ANY_RE if any(SECTION_ANY_RE.match(l) for l in lines) else HWP_SECTION_RE
     if header is not None:
-        s2 = next((i for i in range(header, -1, -1) if SECTION_ANY_RE.match(lines[i])), header - 1)
-        s3 = next((i for i in range(header + 1, len(lines)) if SECTION_ANY_RE.match(lines[i])), len(lines))
+        s2 = next((i for i in range(header, -1, -1) if section_re.match(lines[i])), header - 1)
+        s3 = next((i for i in range(header + 1, len(lines)) if section_re.match(lines[i])), len(lines))
     else:
         s2 = next((i for i, l in enumerate(lines) if SECTION2_RE.search(l)), len(lines))
         s3 = next((i for i, l in enumerate(lines) if SECTION3_RE.search(l) and i > s2), len(lines))
@@ -468,6 +497,13 @@ def parse_advisory(text, source_name=""):
             if nxt and not nxt.startswith(("•", "❸", "➌")) and not item.endswith(("다.", "다", "요.")):
                 item += " " + re.sub(r"\s+", " ", nxt)
             record["actions"].append({"text": item, "done": False})
+    # Trend reports: "○" items in the response section addressed to system operators.
+    section = ""
+    for line in lines:
+        if HWP_SECTION_RE.match(line):
+            section = line
+        elif re.search(r"운영|운용", section) and re.search(r"대응|조치", section) and re.match(r"^\s*○", line):
+            record["actions"].append({"text": re.sub(r"\s+", " ", line).strip(" ○"), "done": False})
     record["warnings"] = check_consistency(record)
     return record
 
@@ -564,6 +600,93 @@ def gpu_rows(rows, asset, version):
     return rows, ""
 
 
+def netfx_matches(label, netfx):
+    """Does a row's .NET column ('3.5 + 4.8.1', '4.8', '3.5 + 4.6.2~4.7.2') include this 4.x release?"""
+    part = re.sub(r"^.*?Server\s*[\d/]+(?:\s*R2)?", "", label or "", flags=re.I)
+    for item in re.split(r"\+", part):
+        bounds = re.findall(r"\d+(?:\.\d+)+", item)
+        if len(bounds) == 1 and vcmp(bounds[0], netfx) == 0 and ncomponents(bounds[0]) == ncomponents(netfx):
+            return True
+        if len(bounds) == 2 and "~" in item and vcmp(bounds[0], netfx) <= 0 <= vcmp(bounds[1], netfx):
+            return True
+    return False
+
+
+def dotnet_judge(rows, asset, version):
+    """Judge an ASP.NET System.Web.dll version. Rows name a Windows Server release and the installed .NET lines;
+    the fixed version is compared directly because these tables are typed by hand (e.g. '4.8.48.13.0 미만')."""
+    d = asset.get("detail") or {}
+    os_name, netfx, line = d.get("os", ""), d.get("netfx", ""), d.get("line") or version.split(".")[0]
+    m = re.search(r"Server\s*(\d{4})", os_name, re.I)
+    if not os_name:
+        return "review", "", "운영체제를 알 수 없어 권고 표의 행을 고를 수 없습니다. Windows 수집 명령으로 목록을 가져오세요."
+    if not m:
+        if d.get("iis"):
+            return "review", "", f"권고 표는 Windows Server만 다룹니다. 이 시스템({os_name})에 IIS가 설치되어 있으니 Windows 업데이트 적용 여부를 확인하세요."
+        return "not_affected", "", f"권고 표는 Windows Server만 다루며 이 시스템({os_name})에는 IIS가 없습니다."
+    year = m.group(1)
+    if int(year) <= 2012:
+        return "affected", "지원 OS로 업그레이드", f"Windows Server {year}은(는) 패치가 제공되지 않습니다. 운영체제 업그레이드가 필요합니다."
+    if "iis" in d and not d.get("iis"):
+        return "not_affected", "", ("IIS(W3SVC)가 설치되어 있지 않아 이 취약점의 공격 경로가 없습니다. "
+                                    "다음 정기 업데이트 때 함께 적용하세요.")
+    feature = d.get("aspnet45" if line == "4" else "aspnet35")
+    if feature == "0":
+        name = "ASP.NET 4.x" if line == "4" else "ASP.NET 3.5"
+        return "not_affected", "", (f"IIS{(' ' + d['iis_version']) if d.get('iis_version') else ''}에 {name} 기능이 설치되어 있지 않아 "
+                                    "이 System.Web.dll이 웹 요청을 처리하지 않습니다. 다음 정기 업데이트 때 함께 적용하세요.")
+    os_rows = [x for x in rows if re.search(rf"Server\s*(?:\d{{4}}/)*{year}\b", x["row"].get("label", ""))]
+    same_line = [x for x in os_rows if x["fixed"] and x["fixed"][0].split(".")[0] == line]
+    picked = [x for x in same_line if netfx and netfx_matches(x["row"].get("label"), netfx)] or (same_line if not netfx else [])
+    if not picked:
+        combo = f"Server {year} · .NET {netfx or '버전 미확인'}"
+        return "review", "", f"권고 표에 {combo} 조합의 System.Web.dll {line}.x 행이 없습니다. 원문을 확인하세요."
+    verdicts = {}
+    for x in picked:
+        f = min(x["fixed"], key=vparts)
+        verdicts.setdefault("affected" if vcmp(version, f) < 0 else "patched", []).append((f, x))
+    targets = ", ".join(dict.fromkeys(f for v in verdicts.values() for f, _ in v))
+    if len(verdicts) > 1:
+        return "review", targets, f".NET 4.x 계열을 알 수 없어 해결 버전이 둘 이상입니다({targets}). 설치된 .NET 버전을 확인하세요."
+    status, items = next(iter(verdicts.items()))
+    f, x = items[0]
+    where = f"Server {year} · {x['row'].get('label', '').split(year, 1)[-1].strip() or '.NET'}"
+    note = " (권고 표의 영향 버전 표기는 원문 오류로 보여 해결 버전으로 판정했습니다.)" if x["issues"] else ""
+    if status == "affected":
+        reason = f"{version}은(는) {where} 행의 해결 버전 {f} 미만입니다." + note
+        if d.get("iis") and d.get("iis") != "Running":
+            reason += f" IIS 서비스 상태: {d['iis']}."
+        return "affected", f, reason
+    return "patched", f, f"{version} ≥ {where} 행의 해결 버전 {f}" + note
+
+
+def windows_judge(rows, asset, version):
+    """Judge a Windows build. Rows are per release ('Windows 11 24H2 | 10.0.26100.10248 미만'); the build number
+    (third part) picks the row and the update revision (UBR, fourth part) decides."""
+    d = asset.get("detail") or {}
+    name = d.get("os") or "Windows"
+    parts = re.findall(r"\d+", version)
+    if len(parts) < 4:
+        return "review", "", f"업데이트 수준(UBR)을 알 수 없습니다({version}). 바뀐 Windows 수집 명령으로 목록을 다시 가져오세요."
+    build = ".".join(parts[:3])
+    picked = [x for x in rows if any(prefix(f, 3) == build for f in x["fixed"])]
+    if not picked:
+        server = "server" in (d.get("installation", "") + name).lower()
+        listed = ", ".join(dict.fromkeys(x["row"].get("label", "") for x in rows if x["row"].get("label")))
+        hint = ("권고 표에 Windows Server 빌드가 명시되지 않았습니다." if server else
+                f"권고 표에 이 빌드({build})가 없습니다. 지원이 끝난 버전이거나 표에 없는 에디션일 수 있습니다.")
+        return "review", "", f"{name} {build}: {hint} Microsoft 보안 업데이트 가이드에서 해당 CVE의 KB를 확인하세요. (표: {listed})"
+    x = picked[0]
+    f = next(f for f in x["fixed"] if prefix(f, 3) == build)
+    label = x["row"].get("label") or build
+    note = ""
+    if "server" in (d.get("installation", "") + name).lower() and "server" not in label.lower():
+        note = f" ({name}은(는) {label}와 빌드가 같아 같은 누적 업데이트로 판정했습니다. MS 가이드에서 KB를 확인하세요.)"
+    if vcmp(version, f) < 0:
+        return "affected", f, f"{version}은(는) {label} 행의 해결 빌드 {f} 미만입니다." + note
+    return "patched", f, f"{version} ≥ {label} 행의 해결 빌드 {f}" + note
+
+
 def assess(advisory, assets):
     """Compare confirmed advisory products with assets. Returns result rows."""
     results = []
@@ -597,6 +720,12 @@ def assess(advisory, assets):
                    "distro": bool(asset.get("distro")), "target": "", "status": "review", "reason": ""}
             if not version:
                 res["reason"] = "자산 버전을 알 수 없습니다."
+                results.append(res)
+                continue
+            if key in ("dotnet-aspnet", "windows"):
+                judge = dotnet_judge if key == "dotnet-aspnet" else windows_judge
+                res["status"], res["target"], res["reason"] = judge(rows, asset, asset.get("version", "") or version)
+                res["plan"] = action_plan(res, asset, advisory)
                 results.append(res)
                 continue
             arows, gpu_note = gpu_rows(rows, asset, version) if key.startswith("nvidia-driver") else (rows, "")
@@ -655,8 +784,40 @@ def assess(advisory, assets):
                                   " 단, 배포판 패키지는 버전 번호를 올리지 않고 보안 수정을 반영(backport)할 수 있어 배포판 보안 공지 확인이 필요합니다.")
             res["plan"] = action_plan(res, asset, advisory)
             results.append(res)
+    results += missing_windows_data(advisory, assets, results)
     order = {"affected": 0, "review": 1, "patched": 2, "not_affected": 3}
     return sorted(results, key=lambda r: (order[r["status"]], r["product"], r["asset"]))
+
+
+# Products judged from data only the newer Windows collection command records.
+WINDOWS_DATA = {"dotnet-aspnet": ".NET Framework·IIS(netfx 줄)", "windows": "Windows 빌드(winos 줄)"}
+
+
+def missing_windows_data(advisory, assets, results):
+    """Imported Windows systems without the data a Windows-only product needs. Without these rows an old list
+    would make the advisory read '해당 0건', as if the system were safe."""
+    hosts = {}
+    for a in assets:
+        d = a.get("detail") or {}
+        if a.get("source") == "import" and d.get("manager") == "windows" and d.get("host"):
+            hosts.setdefault(d["host"], set()).add(a.get("key"))
+    out = []
+    for product in advisory.get("products", []):
+        key = product.get("key")
+        if key not in WINDOWS_DATA:
+            continue
+        label = product.get("label") or KNOWN_PRODUCTS[key][0]
+        for host, keys in sorted(hosts.items()):
+            if key in keys:
+                continue
+            out.append({"asset_id": f"import-missing-{key}-{host}", "asset": "", "location": f"{host} · 수집 정보 없음",
+                        "product": key, "product_label": label, "cves": product.get("cves", []), "version": "",
+                        "source": "import", "distro": False, "target": "", "status": "review",
+                        "reason": f"이 시스템의 목록에 {WINDOWS_DATA[key]} 정보가 없어 판정하지 못했습니다. "
+                                  "이전 수집 명령으로 만든 목록입니다.",
+                        "plan": [f"[{host}] 보안권고 대응 화면을 새로고침한 뒤 Windows Server 수집 명령을 다시 복사해 실행",
+                                 "새 목록을 올리고 [등록 자산으로만 판정]"]})
+    return out
 
 
 def action_plan(res, asset, advisory):
@@ -743,6 +904,25 @@ def windows_plan(res, detail, target, cves):
     """Steps for a Windows server asset: the program that ships the component is what gets updated."""
     where = f"[{detail.get('host', '')}] "
     kind = detail.get("kind")
+    if kind == "winos":
+        msrc = " · ".join(f"https://msrc.microsoft.com/update-guide/vulnerability/{c}" for c in cves)
+        return [where + f"Windows 업데이트(또는 WSUS)로 누적 업데이트를 적용해 빌드를 {target} 이상으로 올리기",
+                "Microsoft 보안 업데이트 가이드에서 버전별 KB 확인: " + msrc,
+                where + "적용 후 재부팅 (재부팅 전에는 이전 빌드가 실행됩니다)",
+                where + "빌드 확인: winver 또는 (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').UBR",
+                "업데이트 후 PowerShell 수집 명령으로 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]"]
+    if kind == "netfx":
+        msrc = " · ".join(f"https://msrc.microsoft.com/update-guide/vulnerability/{c}" for c in cves)
+        if res["target"] == "지원 OS로 업그레이드":
+            return [where + f"{detail.get('os', 'Windows Server')}은(는) 보안 업데이트가 제공되지 않습니다. 지원되는 Windows Server로 이전 계획 수립",
+                    "이전 전까지 웹 방화벽(WAF) 차단정책을 적용하고 IIS의 외부 노출을 최소화",
+                    "참고: " + msrc]
+        fw = "$env:windir\\Microsoft.NET\\Framework64\\" + detail.get("file", "v4.0.30319\\System.Web.dll")
+        return [where + f"Windows 업데이트(또는 WSUS)로 .NET Framework 보안 업데이트를 적용해 System.Web.dll을 {target} 이상으로 올리기",
+                "Microsoft 보안 업데이트 가이드에서 OS·.NET 조합별 KB 확인: " + msrc,
+                where + "적용 후 재부팅 (최소한 iisreset으로 IIS 재시작)",
+                where + f"파일 버전 확인: (Get-Item \"{fw}\").VersionInfo.FileVersion",
+                "업데이트 후 PowerShell 수집 명령으로 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]"]
     if kind == "dll":
         path = detail.get("path", "").replace("'", "''")
         steps = [where + f"OpenSSL을 포함한 프로그램 '{detail.get('program', '')}'의 공급사에 OpenSSL {target} 이상이 들어간 "
