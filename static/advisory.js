@@ -129,7 +129,7 @@ function renderAdvDetail() {
   ${!(a.products || []).some((p) => p.key) ? '<p class="result-warning">판정할 제품이 없습니다. 위 추출 결과에 제품과 영향 버전을 추가하세요. 이 상태의 판정 결과(해당 0건)는 영향이 없다는 뜻이 아닙니다.</p>' : ''}
   ${s ? `<div class="adv-summary"><span class="badge high">해당 ${s.affected}</span><span class="badge medium">확인 필요 ${s.review}</span><span class="badge ready">패치됨 ${s.patched}</span><span class="badge info">해당 없음 ${s.not_affected}</span><span>미조치 <strong>${s.open}</strong> · 조치 완료·예외 ${s.done}</span></div>${resultRows(a)}` : `<p class="field-hint">${a.confirmed ? '판정을 실행하세요.' : '추출 결과를 확인한 뒤 판정할 수 있습니다.'}</p>`}
   ${a.assessment && (a.assessment.collect_notes || []).length ? `<div class="result-warning">${a.assessment.collect_notes.map(escapeHTML).join('<br>')}</div>` : ''}</section>`;
-  box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▤</div><div><h3>${escapeHTML(a.title)}</h3><p>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves.length}개 · ${escapeHTML(a.source_name || '')}</p></div><div class="result-actions"><a class="button secondary" href="/api/advisories/${encodeURIComponent(a.id)}/report.csv">이행 현황 CSV</a><button class="button danger" data-min-role="admin" id="adv-delete">삭제</button></div></div>
+  box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▤</div><div><h3>${escapeHTML(a.title)}</h3><p>${escapeHTML(a.date || '날짜 없음')} · CVE ${a.cves.length}개 · ${escapeHTML(a.source_name || '')}</p></div><div class="result-actions"><button class="button secondary" data-ctx-chat="advisory">결과에 대해 질문</button><a class="button secondary" href="/api/advisories/${encodeURIComponent(a.id)}/report.csv">이행 현황 CSV</a><button class="button danger" data-min-role="admin" id="adv-delete">삭제</button></div></div>
   ${sev ? `<div class="check-grid">${sev}</div>` : ''}
   ${warnings ? `<div class="result-warning"><strong>권고문 확인 필요</strong><ul class="adv-warnings">${warnings}</ul></div>` : ''}
   ${relatedHTML(a)}
@@ -137,6 +137,7 @@ function renderAdvDetail() {
   ${actions ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">05</span><h2>권고문 조치사항</h2></div>${actions}</section>` : ''}
   ${refs ? `<section class="adv-section"><div class="adv-section-head"><span class="section-number">06</span><h2>참고 자료</h2></div><ul class="adv-refs">${refs}</ul></section>` : ''}
   <details class="api-details adv-text"><summary>추출한 원문 보기 <span>배포 추적 워터마크 제거</span></summary><pre>${escapeHTML(a.text || '')}</pre></details>`;
+  window.ctxSync?.('advisory');
 }
 
 function readProducts() {

@@ -27,6 +27,7 @@ ROUTE_ROLES = {"/api/settings": "admin", "/api/models": "admin", "/api/discovery
                "/api/assets": "operator", "/api/assets/import": "operator", "/api/assets/delete": "operator",
                "/api/assets/inventory": "operator", "/api/assets/inventory/delete": "operator",
                "/api/users": "admin", "/api/users/update": "admin", "/api/users/delete": "admin"}
+API_FORMATS = ("openwebui", "openai")
 PREFIX_ROLES = [("/api/advisories/", "operator"), ("/api/jobs/", "operator")]
 
 
@@ -41,10 +42,14 @@ def merge_settings(body, current):
             if not isinstance(body[key], str) or len(body[key]) > 2048:
                 raise ValueError("설정 문자열이 올바르지 않습니다: " + key)
             result[key] = body[key].strip()
+    if "api_format" in body:
+        if body["api_format"] not in API_FORMATS:
+            raise ValueError("API 형식은 Open WebUI 또는 OpenAI 호환 중에서 고르세요.")
+        result["api_format"] = body["api_format"]
     parse_hosts(result["approved_hosts"])
     result["base_url"] = validate_url(result["base_url"]).rstrip("/")
     if urllib.parse.urlsplit(result["base_url"]).query:
-        raise ValueError("Open WebUI 기본 URL에는 쿼리를 넣지 마세요.")
+        raise ValueError("LLM API 기본 URL에는 쿼리를 넣지 마세요.")
     if result["site_url"]:
         result["site_url"] = validate_url(result["site_url"])
     if result["source_path"]:
@@ -192,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.reply(200, {"status": "ok"})
             if not path.startswith("/api/"):
-                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/posture.js": "posture.js", "/chat.js": "chat.js",
+                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/posture.js": "posture.js", "/ctxchat.js": "ctxchat.js", "/chat.js": "chat.js",
                           "/users.js": "users.js", "/login.js": "login.js", "/styles.css": "styles.css",
                           "/ministry-logo.jpg": "ministry-logo.jpg"}
                 if path not in static:
@@ -309,8 +314,8 @@ class Handler(BaseHTTPRequestHandler):
             role = ROUTE_ROLES.get(path) or next((r for prefix, r in PREFIX_ROLES if path.startswith(prefix)), None)
             if path.startswith("/api/advisories/") and path.endswith("/delete"):
                 role = "admin"  # deleting an advisory removes its action history
-            if path.startswith("/api/jobs/") and path.endswith("/chat"):
-                role = "viewer"  # asking about a report changes nothing
+            if path.endswith("/chat") and path.startswith(("/api/jobs/", "/api/advisories/", "/api/assets/posture/")):
+                role = "viewer"  # asking about a report, an advisory or the posture view changes nothing
             self.guard(role or "admin", mutation=True)
             if path.startswith("/api/users"):
                 return self.users(path, body)
@@ -364,9 +369,26 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "status":
                     self.audit("advisory.status", rest[0], f"{str(body.get('key', ''))[:80]} → {str(body.get('status', ''))[:20]}")
                     return self.reply(200, advisory_service.set_status(rest[0], body, actor=self.user["username"]))
+                if action == "chat":
+                    context = advisory_service.chat_context(rest[0])
+                    self.audit("advisory.chat", rest[0])
+                    return self.reply(200, llm.context_chat(
+                        load_settings(), "보안권고문과 판정·조치 현황 JSON", context, body,
+                        trace={"job": "adv-" + rest[0], "stage": "advisory-chat", "actor": self.user.get("username")}))
                 if action == "delete":
                     self.audit("advisory.delete", rest[0])
                     return self.reply(200, advisory_service.delete(rest[0]))
+            if path == "/api/assets/posture/chat":
+                host = str(body.get("host") or "")[:200] or None
+                advisory_id = str(body.get("advisory") or "") or None
+                if advisory_id:
+                    advisory_service.path_for(advisory_id)  # rejects malformed ids
+                context = advisory_service.posture_context(host, advisory_id)
+                self.audit("posture.chat", host or "", advisory_id or "")
+                return self.reply(200, llm.context_chat(
+                    load_settings(), "보유 시스템별 보안권고 조치 현황 JSON", context, body,
+                    trace={"job": "posture", "stage": "posture-chat", "actor": self.user.get("username"),
+                           "finding": "|".join(x for x in (host, advisory_id) if x) or None}))
             if path == "/api/assets/collect":
                 self.audit("asset.collect")
                 return self.reply(200, assets.collect())

@@ -552,6 +552,48 @@ class InventoryTests(unittest.TestCase):
         svc.delete(record["id"])
         assets.delete_import("WIN-POS")
 
+    def test_chat_context(self):
+        from security_app import llm, llm_log
+        assets.import_inventory(WINDOWS, "WIN-CHAT")
+        record = svc.create({"name": "openssl.txt", "text": OPENSSL})
+        record = svc.update(record["id"], {"confirmed": True})
+        svc.assess(record["id"], collect=False)
+        item = next(i for i in svc.posture()["cells"][record["id"]]["WIN-CHAT"]["items"] if i["status"] == "affected")
+        svc.set_status(record["id"], {"key": item["key"], "status": "in_progress", "note": "점검 창 예약"})
+        context = svc.chat_context(record["id"])
+        rows = context["판정"]["결과"]
+        self.assertEqual(rows[0]["판정"], "해당")  # affected first
+        self.assertIn("점검 창 예약", [r["메모"] for r in rows])
+        self.assertIn("조치 중", [r["조치 상태"] for r in rows])
+        whole = svc.posture_context()
+        self.assertIn("WIN-CHAT", [s["시스템"] for s in whole["보유 시스템"]])
+        self.assertNotIn("질문 대상", whole)
+        self.assertTrue(any(i["시스템"] == "WIN-CHAT" for i in whole["남은 조치 항목"]))
+        focus = svc.posture_context("WIN-CHAT", record["id"])["질문 대상"]
+        self.assertTrue(focus["항목"] and all(i["시스템"] == "WIN-CHAT" for i in focus["항목"]))
+        for bad in (("NO-SUCH-HOST", None), (None, "0" * 24)):
+            with self.assertRaises(KeyError):
+                svc.posture_context(*bad)
+
+        settings = {"llm_enabled": True, "model": "fixture", "max_tokens": 2048, "api_key": "key-for-chat-test"}
+        question = {"messages": [{"role": "user", "content": "무엇부터 조치할까요? key-for-chat-test"}]}
+        with mock.patch.object(llm, "send", return_value="WIN-CHAT부터 조치하세요.") as send:
+            answer = llm.context_chat(settings, "현황", whole, question, trace=None)
+        self.assertEqual(answer["answer"], "WIN-CHAT부터 조치하세요.")
+        sent = send.call_args.args[1]
+        self.assertIn("WIN-CHAT", sent[0]["content"])
+        self.assertNotIn("key-for-chat-test", str(sent))
+        with self.assertRaises(ValueError):
+            llm.context_chat({**settings, "llm_enabled": False}, "현황", whole, question, trace=None)
+        with self.assertRaises(ValueError):
+            llm.context_chat(settings, "현황", whole, {"messages": [{"role": "assistant", "content": "x"}]}, trace=None)
+        self.assertTrue(str(llm_log.path("adv-" + record["id"])).endswith(".json"))
+        self.assertTrue(str(llm_log.path("posture")).endswith("posture.json"))
+        with self.assertRaises(ValueError):
+            llm_log.path("adv-../x")
+        svc.delete(record["id"])
+        assets.delete_import("WIN-CHAT")
+
     def test_nvidia_inventory(self):
         self.assertEqual(assets.nvidia_windows_version("32.0.15.8278"), "582.78")
         self.assertEqual(assets.nvidia_windows_version("31.0.15.5222"), "552.22")

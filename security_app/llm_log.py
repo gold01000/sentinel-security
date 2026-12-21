@@ -19,7 +19,8 @@ MAX_ENTRIES = 400
 
 
 def path(job_id):
-    if not re.fullmatch(r"[0-9a-f]{24}", str(job_id or "")):
+    # Scan jobs use their id; advisory chats use "adv-<id>", the asset posture view "posture".
+    if not re.fullmatch(r"(?:adv-)?[0-9a-f]{24}|posture", str(job_id or "")):
         raise ValueError("작업 ID가 올바르지 않습니다.")
     return DATA / "llm-logs" / f"{job_id}.json"
 

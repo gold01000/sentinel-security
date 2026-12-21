@@ -153,7 +153,7 @@ function renderSkills() {
   const canLLM = state.settings.llm_enabled && state.settings.model;
   $('use-llm').disabled = !canLLM;
   if (!canLLM) $('use-llm').checked = false;
-  $('llm-option-hint').textContent = canLLM ? `모델: ${state.settings.model} · 탭별 보안점검 안내서 프롬프트 자동 적용` : '설정에서 Open WebUI와 모델을 연결하세요.';
+  $('llm-option-hint').textContent = canLLM ? `모델: ${state.settings.model} · 탭별 보안점검 안내서 프롬프트 자동 적용` : '설정에서 LLM 연결과 모델을 설정하세요.';
   updateStartButton();
 }
 
@@ -202,7 +202,7 @@ function setView(view) {
     return;
   }
   $('page-title').textContent = view === 'settings' ? '내 환경에 맞게 연결하세요.' : '앱의 보안을 한 단계 먼저.';
-  $('page-description').textContent = view === 'settings' ? 'Open WebUI, LLM 모델과 기본 점검 대상을 한곳에서 관리합니다.' : '코드부터 실행 중인 서비스까지, 근거를 바탕으로 보안 위험을 확인하세요.';
+  $('page-description').textContent = view === 'settings' ? 'LLM 연결(Open WebUI·OpenAI 호환), 모델과 기본 점검 대상을 한곳에서 관리합니다.' : '코드부터 실행 중인 서비스까지, 근거를 바탕으로 보안 위험을 확인하세요.';
   if (view === 'settings') { fillSettings(); renderEngines(); return; }
   const source = view === 'source';
   $('source-target').classList.toggle('hidden', !source);
@@ -217,8 +217,20 @@ function updateConnection() {
   const enabled = state.settings.llm_enabled && state.settings.model;
   $('llm-status').classList.toggle('connected', Boolean(enabled));
   $('llm-status').innerHTML = `<span class="status-dot"></span>${enabled ? escapeHTML(state.settings.model) : 'LLM 미설정'}`;
-  $('llm-status').title = enabled ? '모델이 설정되었습니다. 연결 확인은 설정 화면에서 실행하세요.' : 'Open WebUI 설정이 필요합니다.';
+  $('llm-status').title = enabled ? '모델이 설정되었습니다. 연결 확인은 설정 화면에서 실행하세요.' : 'LLM 연결 설정이 필요합니다.';
   $('workspace-name').textContent = state.settings.target_name || '내 프로젝트';
+}
+
+const API_FORMAT_HINTS = {
+  openwebui: ['http://localhost:3000', 'Open WebUI 주소를 입력하세요. /api/models와 /api/chat/completions를 사용합니다.', 'LOCAL LLM'],
+  openai: ['https://api.clovastudio.go.kr/api/v1', '버전 경로까지 넣은 base URL을 입력하세요(OpenAI SDK의 base_url과 같음). 뒤에 /chat/completions와 /models를 붙여 호출합니다. 모델 목록을 못 불러오면 모델 ID를 직접 입력하세요. 외부 서비스라면 마스킹한 점검 결과·권고 판정 결과가 그 서비스로 전송됩니다.', 'OPENAI COMPATIBLE'],
+};
+
+function updateApiFormat() {
+  const [placeholder, hint, label] = API_FORMAT_HINTS[$('setting-api-format').value] || API_FORMAT_HINTS.openwebui;
+  $('setting-base-url').placeholder = placeholder;
+  $('base-url-hint').textContent = hint;
+  $('llm-kind-label').textContent = label;
 }
 
 function fillSettings() {
@@ -227,12 +239,14 @@ function fillSettings() {
   $('setting-api-key').value = '';
   $('clear-api-key').checked = false;
   $('setting-llm-enabled').checked = Boolean(state.settings.llm_enabled);
+  $('setting-api-format').value = state.settings.api_format || 'openwebui';
+  updateApiFormat();
   $('key-status').textContent = state.settings.has_api_key ? '등록됨 · 빈칸이면 유지' : '미등록';
-  $('setting-api-key').placeholder = state.settings.has_api_key ? '변경할 때만 새 API 키를 입력하세요' : 'Open WebUI API 키 입력';
+  $('setting-api-key').placeholder = state.settings.has_api_key ? '변경할 때만 새 API 키를 입력하세요' : 'API 키 입력';
 }
 
 function settingsPayload() {
-  return {base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
+  return {api_format:$('setting-api-format').value, base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
     model:$('setting-model').value.trim(), llm_enabled:$('setting-llm-enabled').checked, timeout:Number($('setting-timeout').value),
     max_tokens:Number($('setting-max-tokens').value), target_name:$('setting-target-name').value.trim(),
     source_path:$('setting-source-path').value.trim(), site_url:$('setting-site-url').value.trim(), approved_hosts:$('setting-approved-hosts').value.trim(),
@@ -256,12 +270,12 @@ async function saveSettings() {
 
 async function fetchModels() {
   $('fetch-models').disabled = true;
-  $('model-status').textContent = 'Open WebUI 연결을 확인하고 모델을 불러오는 중입니다…';
+  $('model-status').textContent = 'LLM 서버 연결을 확인하고 모델을 불러오는 중입니다…';
   try {
-    const result = await api('/api/models', {base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked});
+    const result = await api('/api/models', {api_format:$('setting-api-format').value, base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked});
     $('model-list').innerHTML = result.models.map((m) => `<option value="${escapeHTML(m.id)}">${escapeHTML(m.name)}</option>`).join('');
     if (!$('setting-model').value && result.models.length) $('setting-model').value = result.models[0].id;
-    $('model-status').textContent = result.models.length ? `연결 성공 · ${result.models.length}개 모델. 원하는 모델을 선택한 뒤 설정을 저장하세요.` : '연결됐지만 사용 가능한 모델이 없습니다. Open WebUI 모델 설정을 확인하세요.';
+    $('model-status').textContent = result.models.length ? `연결 성공 · ${result.models.length}개 모델. 원하는 모델을 선택한 뒤 설정을 저장하세요.` : '연결됐지만 사용 가능한 모델이 없습니다. 모델 설정을 확인하거나 모델 ID를 직접 입력하세요.';
   } catch (e) { $('model-status').textContent = e.message; toast(e.message, true); }
   finally { $('fetch-models').disabled = false; }
 }
@@ -599,6 +613,7 @@ document.addEventListener('input',(event)=>{ if(event.target.id==='result-search
 $('start-scan').addEventListener('click',startScan);
 $('save-settings').addEventListener('click',saveSettings);
 $('fetch-models').addEventListener('click',fetchModels);
+$('setting-api-format').addEventListener('change',updateApiFormat);
 $('workspace-button').addEventListener('click',()=>setView('settings'));
 $('zip-upload').addEventListener('change',(e)=>upload(e.target.files[0]));
 $('folder-upload').addEventListener('change',(e)=>uploadFolder(e.target.files));

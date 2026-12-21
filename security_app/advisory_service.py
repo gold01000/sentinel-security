@@ -472,3 +472,95 @@ def posture():
                                            "items": grouped.get(s["host"], [])} for s in systems}
     return {"systems": systems, "advisories": advisories, "cells": cells,
             "action_labels": ACTION_STATUSES, "result_labels": adv.STATUS_LABELS}
+
+
+# Questions to the LLM about one advisory or about the asset posture view. The server builds the context
+# from stored data, so the browser cannot put arbitrary "results" in front of the model.
+RESULT_ORDER = {"affected": 0, "review": 1, "patched": 2, "not_affected": 3}
+CELL_LABELS = {"stale": "재판정 필요(판정 뒤 목록 갱신)", "open": "미조치", "done": "조치 완료·예외",
+               "safe": "해당 없음·패치됨", "none": "해당 제품 없음"}
+CHAT_RESULTS = 150
+CHAT_TEXT = 8000
+
+
+def action_label(result, status):
+    default = "-" if result["status"] in ("patched", "not_affected") else "조치 전"
+    return ACTION_STATUSES.get((status or {}).get("status"), default)
+
+
+def chat_context(identifier):
+    """What the model sees when asked about one advisory: extraction, judgements and action status."""
+    record = load(identifier)
+    a = record.get("assessment") or {}
+    statuses = record.get("statuses") or {}
+    results = sorted(a.get("results") or [], key=lambda r: RESULT_ORDER.get(r.get("status"), 9))
+    rows = []
+    for r in results[:CHAT_RESULTS]:
+        st = statuses.get(adv.result_key(r)) or {}
+        rows.append({"제품": r.get("product_label", ""), "자산": r.get("asset", ""), "위치": r.get("location", ""),
+                     "현재 버전": r.get("version", ""), "판정": adv.STATUS_LABELS.get(r.get("status"), r.get("status")),
+                     "근거": str(r.get("reason", ""))[:400], "목표 버전": r.get("target", ""),
+                     "조치 상태": action_label(r, st), "메모": str(st.get("note", ""))[:300]})
+    return {
+        "권고문": {"제목": record.get("title", ""), "권고일": record.get("date", ""), "CVE": record.get("cves", [])[:60],
+                "심각도": dict(list((record.get("severity") or {}).items())[:30]),
+                "사람 확인 완료": bool(record.get("confirmed")),
+                "추출 경고": [w.get("message", "") for w in record.get("warnings") or []][:20],
+                "제품": [{k: p.get(k) for k in ("label", "key", "affected", "fixed", "rows") if p.get(k)}
+                       for p in record.get("products") or []][:30],
+                "권고 조치사항": [{"내용": x.get("text", ""), "완료": bool(x.get("done"))} for x in record.get("actions") or []][:30],
+                "참고 URL": [x.get("url") for x in record.get("references") or []][:20]},
+        "판정": {"판정 시각": a.get("assessed_at") or "판정 전", "요약": a.get("summary"),
+               "수집 메모": a.get("collect_notes", [])[:10],
+               "결과": rows, "생략한 결과 수": max(0, len(results) - CHAT_RESULTS)},
+        "원문 발췌": str(record.get("text", ""))[:CHAT_TEXT],
+    }
+
+
+def posture_context(host=None, advisory_id=None):
+    """What the model sees in the asset security view, optionally focused on one system and/or advisory."""
+    data = posture()
+    hosts = [s["host"] for s in data["systems"]]
+    if host and host not in hosts:
+        raise KeyError("시스템을 찾을 수 없습니다.")
+    if advisory_id and not any(a["id"] == advisory_id for a in data["advisories"]):
+        raise KeyError("권고문을 찾을 수 없습니다.")
+
+    def item(i, system=None):
+        return {**({"시스템": system} if system else {}), "제품": i["product_label"], "위치": i["location"],
+                "현재 버전": i["version"], "목표 버전": i["target"], "판정": adv.STATUS_LABELS.get(i["status"], i["status"]),
+                "근거": i["reason"][:300], "조치 상태": ACTION_STATUSES.get(i["action"], "조치 전" if i["status"] in ("affected", "review") else "-"),
+                "메모": i["note"][:200]}
+
+    advisories, open_items = [], []
+    for a in data["advisories"]:
+        cells = data["cells"].get(a["id"])
+        row = {"권고문": a["title"], "권고일": a["date"], "CVE 수": a["cves"], "제품": a["products"],
+               "확인 완료": a["confirmed"], "판정 시각": a["assessed_at"] or "판정 전"}
+        if cells:
+            row["시스템별 상태"] = {h: CELL_LABELS[c["state"]] + (f" (미조치 {c['open']}건)" if c["open"] else "")
+                               for h, c in cells.items()}
+        if a["common"]:
+            row["시스템과 무관한 확인 항목"] = [item(i) for i in a["common"]][:10]
+        advisories.append(row)
+        for h, c in (cells or {}).items():
+            for i in c["items"]:
+                if i["status"] in ("affected", "review") and i["action"] not in ("done", "exception", "verified"):
+                    open_items.append({"권고문": a["title"], **item(i, h)})
+    context = {"보유 시스템": [{"시스템": s["host"], "OS": s["os"], "패키지 관리자": s["manager"],
+                             "목록 가져온 시각": s["imported_at"], "대상 제품 수": s["assets"]} for s in data["systems"]],
+               "권고문별 현황": advisories, "남은 조치 항목": open_items[:CHAT_RESULTS],
+               "생략한 남은 조치 수": max(0, len(open_items) - CHAT_RESULTS)}
+    if host or advisory_id:
+        focus = []
+        for a in data["advisories"]:
+            if advisory_id and a["id"] != advisory_id:
+                continue
+            for h, c in (data["cells"].get(a["id"]) or {}).items():
+                if host and h != host:
+                    continue
+                focus += [{"권고문": a["title"], **item(i, h)} for i in c["items"]]
+        context["질문 대상"] = {"시스템": host or "전체", "권고문": next((a["title"] for a in data["advisories"]
+                                                               if a["id"] == advisory_id), "전체"),
+                            "항목": focus[:CHAT_RESULTS]}
+    return context

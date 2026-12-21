@@ -39,7 +39,7 @@ function chatRender() {
 
 function chatOpen(findingId) {
   if (!chatJob) return toast('점검이 끝난 뒤 질문할 수 있습니다.', true);
-  if (!state.settings.llm_enabled || !state.settings.model) return toast('설정에서 Open WebUI와 모델을 연결해야 질문할 수 있습니다.', true);
+  if (!state.settings.llm_enabled || !state.settings.model) return toast('설정에서 LLM 연결과 모델을 설정해야 질문할 수 있습니다.', true);
   chatOpened = true;
   if (findingId) chatCurrent().finding = findingId;
   chatSync(chatJob);

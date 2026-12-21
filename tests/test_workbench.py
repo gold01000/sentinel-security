@@ -122,6 +122,10 @@ class Fixture(BaseHTTPRequestHandler):
                 return self.send(200, {"data": {"access_token": "issued-user-a"}})
             return self.send(401, {"error": "invalid credentials"})
         Fixture.posted.append(payload)
+        if self.path == "/compat/v1/chat/completions":  # OpenAI-compatible API (Clova Studio Gov style)
+            if self.headers.get("Authorization") != "Bearer compat-key":
+                return self.send(401, {"error": {"message": "Invalid API key", "type": "invalid_api_key"}})
+            return self.send(200, {"choices": [{"message": {"content": "호환 응답", "reasoning": "생각"}}]})
         if self.path == "/api/chat/completions":
             return self.send(200, {"choices": [{"message": {"content": "# 필요조치사항\n- **검토 후보**를 확인하세요. synthetic@example.test\n\n| 우선순위 | 대상 | 구체적인 수정 및 설정 방법 | 근거 |\n| :--- | :--- | :--- | :--- |\n| 높음 | 인증 | 세션 설정 수정 | 점검 결과 |"}}]})
         self.send(405, {"error": "unexpected mutation"})
@@ -517,6 +521,22 @@ class WorkbenchTests(unittest.TestCase):
         self.assertNotIn("synthetic@example.test", result["text"])
         self.assertEqual(result["profile"], "source-guide")
         self.assertIn("허가된 화이트박스 점검", payload["messages"][0]["content"])
+
+    def test_api_format(self):
+        base = {**DEFAULT_SETTINGS, "model": "m"}
+        self.assertEqual(DEFAULT_SETTINGS["api_format"], "openwebui")
+        self.assertEqual(llm.api_url({**base, "base_url": "http://h:3000/api"}, "/api/chat/completions"),
+                         "http://h:3000/api/chat/completions")
+        compat = {**base, "api_format": "openai", "base_url": "https://api.example.test/api/v1/"}
+        self.assertEqual(llm.api_url(compat, "/api/chat/completions"), "https://api.example.test/api/v1/chat/completions")
+        self.assertEqual(llm.api_url(compat, "/api/models"), "https://api.example.test/api/v1/models")
+        self.assertEqual(merge_settings({"api_format": "openai"}, DEFAULT_SETTINGS)["api_format"], "openai")
+        with self.assertRaises(ValueError):
+            merge_settings({"api_format": "clova"}, DEFAULT_SETTINGS)
+        settings = {**base, "api_format": "openai", "base_url": self.site + "/compat/v1", "api_key": "compat-key"}
+        self.assertEqual(llm.complete(settings, "s", "u"), "호환 응답")
+        with self.assertRaisesRegex(ValueError, "HTTP 401 \\(Invalid API key\\)"):
+            llm.complete({**settings, "api_key": "wrong"}, "s", "u")
 
     def test_chat_about_report(self):
         settings = {**DEFAULT_SETTINGS, "base_url": self.site, "model": "fixture-local", "llm_enabled": True}

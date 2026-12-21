@@ -120,6 +120,7 @@ function itemTable(advId, items) {
 }
 
 function renderPostureDetail() {
+  window.ctxSync?.('posture');
   const box = $('posture-detail');
   const d = pos.data;
   if (pos.cell) {
@@ -130,7 +131,7 @@ function renderPostureDetail() {
       const stale = c.state === 'stale' ? '<p class="result-warning">이 시스템의 패키지 목록을 판정 뒤에 다시 가져왔습니다. 아래는 이전 목록 기준 결과이니 [전체 재판정]이나 권고문 화면에서 다시 판정하세요.</p>' : '';
       const items = c.items.length ? itemTable(a.id, c.items) : '<p class="folder-empty">이 시스템에는 권고문의 제품이 없습니다.</p>';
       const common = (a.common || []).length ? `<div class="adv-section-head posture-sub"><h2>시스템과 무관한 확인 항목</h2><span class="subtle-label">모든 시스템 공통</span></div>${itemTable(a.id, a.common)}` : '';
-      box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▦</div><div><h3>${escapeHTML(pos.cell.host)} · ${escapeHTML(a.title)}</h3><p>${escapeHTML([a.date, `판정 ${when(a.assessed_at)}`].filter(Boolean).join(' · '))}</p></div><span class="badge ${b.cls}">${escapeHTML(b.text)}</span><div class="result-actions"><button class="button secondary" data-pos-open="${escapeHTML(a.id)}">권고문 화면에서 열기</button></div></div>${stale}${items}${common}`;
+      box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▦</div><div><h3>${escapeHTML(pos.cell.host)} · ${escapeHTML(a.title)}</h3><p>${escapeHTML([a.date, `판정 ${when(a.assessed_at)}`].filter(Boolean).join(' · '))}</p></div><span class="badge ${b.cls}">${escapeHTML(b.text)}</span><div class="result-actions"><button class="button secondary" data-ctx-chat="posture">이 항목에 대해 질문</button><button class="button secondary" data-pos-open="${escapeHTML(a.id)}">권고문 화면에서 열기</button></div></div>${stale}${items}${common}`;
       return;
     }
     pos.cell = null;
@@ -144,7 +145,7 @@ function renderPostureDetail() {
       return `<tr><td class="posture-adv"><strong>${escapeHTML(a.title)}</strong><small>${escapeHTML(a.date || '날짜 없음')}</small></td><td><span class="badge ${b.cls}">${escapeHTML(b.text)}</span></td><td>${escapeHTML(counts)}</td><td>${c && c.items.length ? `<button class="text-button" data-pos-adv="${escapeHTML(a.id)}" data-pos-cell="${escapeHTML(pos.host)}">상세·조치</button>` : ''}</td></tr>`;
     }).join('');
     const t = systemTotals(pos.host);
-    box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▦</div><div><h3>${escapeHTML(pos.host)}</h3><p>${escapeHTML([s && s.os, s && `대상 제품 ${s.assets}개`, s && `목록 가져온 시각 ${when(s.imported_at)}`].filter(Boolean).join(' · '))}</p></div><span class="badge ${t.open ? 'high' : 'ready'}">${t.open ? `미조치 권고 ${t.open} · 항목 ${t.items}` : '남은 조치 없음'}</span></div>
+    box.innerHTML = `<div class="job-banner"><div class="job-status-icon">▦</div><div><h3>${escapeHTML(pos.host)}</h3><p>${escapeHTML([s && s.os, s && `대상 제품 ${s.assets}개`, s && `목록 가져온 시각 ${when(s.imported_at)}`].filter(Boolean).join(' · '))}</p></div><span class="badge ${t.open ? 'high' : 'ready'}">${t.open ? `미조치 권고 ${t.open} · 항목 ${t.items}` : '남은 조치 없음'}</span><div class="result-actions"><button class="button secondary" data-ctx-chat="posture">이 시스템에 대해 질문</button></div></div>
       <div class="result-table-wrap"><table class="result-table posture-system-table"><thead><tr><th>보안권고문</th><th>조치 상태</th><th>판정 결과</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="table-empty">등록한 권고문이 없습니다.</td></tr>'}</tbody></table></div>`;
     return;
   }

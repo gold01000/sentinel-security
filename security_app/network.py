@@ -155,10 +155,18 @@ def json_request(url, api_key, payload=None, timeout=20):
     result = fetch(url, headers=headers, body=json.dumps(payload).encode() if payload is not None else None,
                    timeout=timeout, limit=4 * 1024 * 1024)
     if result["status"] >= 300:
-        raise ValueError(f"Open WebUI 응답 HTTP {result['status']}. 주소·API 키·권한을 확인하세요.")
+        detail = ""
+        try:
+            error = json.loads(result["text"]).get("error")
+            message = error.get("message") if isinstance(error, dict) else error
+            if isinstance(message, str) and message.strip():
+                detail = " (" + message.strip()[:200] + ")"
+        except (ValueError, AttributeError):
+            pass
+        raise ValueError(f"LLM 서버 응답 HTTP {result['status']}{detail}. 주소·API 형식·API 키·권한을 확인하세요.")
     if result["truncated"]:
-        raise ValueError("Open WebUI 응답 크기 제한을 초과했습니다.")
+        raise ValueError("LLM 서버 응답 크기 제한을 초과했습니다.")
     try:
         return json.loads(result["text"])
     except json.JSONDecodeError as e:
-        raise ValueError("JSON 응답이 아닙니다. Open WebUI 기본 URL을 확인하세요.") from e
+        raise ValueError("JSON 응답이 아닙니다. LLM API 기본 URL과 API 형식을 확인하세요.") from e

@@ -101,7 +101,7 @@ def clean_options(body, settings):
             if bool(options["username_b"]) != bool(options["password_b"]):
                 raise ValueError("사용자 B의 아이디와 비밀번호를 모두 입력하세요.")
     if options["use_llm"] and (not settings.get("llm_enabled") or not settings.get("model")):
-        raise ValueError("설정에서 Open WebUI 분석을 활성화하고 모델을 선택하세요.")
+        raise ValueError("설정에서 LLM 분석을 활성화하고 모델을 선택하세요.")
     return options
 
 
@@ -174,7 +174,7 @@ class Manager:
                 self.update(identifier, {"overview": redact_tree(overview, scan.secrets)})
             if options["use_llm"]:
                 scan.checkpoint()
-                self.update(identifier, {"status": "analyzing", "message": "마스킹한 결과를 Open WebUI에서 검토하고 있습니다."})
+                self.update(identifier, {"status": "analyzing", "message": "마스킹한 결과를 LLM이 검토하고 있습니다."})
                 try:
                     result = llm.analyze(settings, self.get(identifier), scan.secrets)
                     scan.checkpoint()
