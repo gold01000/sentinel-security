@@ -11,7 +11,7 @@ from .network import validate_url, scoped_url
 from .storage import (DATA, atomic_json, cleanup_uploads, load_settings, remove_upload, resolve_source,
                       upload_folder_of)
 from .scanning import Scan, Cancelled, redact_tree
-from . import code_overview, finding_review, llm
+from . import code_overview, exclusions, finding_review, llm
 
 ACTIVE = ("queued", "running", "analyzing")
 
@@ -53,6 +53,7 @@ def clean_options(body, settings):
         raise ValueError("관리하거나 점검 권한이 있는 사이트인지 확인하세요.")
     if needs_source:
         options["source_path"] = str(resolve_source(body.get("source_path", settings.get("source_path"))))
+        options["exclude"] = exclusions.clean(body.get("exclude"))
     if needs_site:
         options["site_url"] = validate_url(body.get("site_url", settings.get("site_url", "")))
         for name in ("endpoints", "object_paths", "admin_paths", "page_paths"):
@@ -144,7 +145,7 @@ class Manager:
                    "created_by": actor,
                    "target_name": options["target_name"], "target": display_target,
                    "privacy_target": options["privacy_target"] if options["kind"] == "privacy" else None,
-                   "skills": options["skills"], "active_scan": options["active_scan"], "checks": [], "findings": [], "warnings": [],
+                   "skills": options["skills"], "active_scan": options["active_scan"], "exclude": options.get("exclude", []), "checks": [], "findings": [], "warnings": [],
                    "stats": {}, "message": "점검을 준비하고 있습니다.", "llm": {"status": "pending" if options["use_llm"] else "disabled"}}
             known = [settings.get("api_key", ""), options.get("token_a", ""), options.get("token_b", ""),
                      options.get("username_a", ""), options.get("password_a", ""),
@@ -166,7 +167,8 @@ class Manager:
                 self.review(identifier, scan, options, settings)
             if options["use_llm"] and options.get("source_path"):
                 try:
-                    overview = code_overview.build(options["source_path"], scan.checkpoint)
+                    overview = code_overview.build(options["source_path"], scan.checkpoint,
+                                                   exclude=exclusions.Matcher(options.get("exclude") or []))
                 except Cancelled:
                     raise
                 except Exception as e:  # noqa: BLE001 - the summary is optional context

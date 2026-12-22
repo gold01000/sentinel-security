@@ -71,10 +71,13 @@ CONTROLS = {
 }
 
 
-def _walk(source, checkpoint, limits):
+def _walk(source, checkpoint, limits, exclude=None):
     count = 0
     for parent, dirs, files in os.walk(source, followlinks=False):
         checkpoint()
+        if exclude:
+            dirs[:] = [d for d in dirs if not exclude.under(source, pathlib.Path(parent) / d)]
+            files[:] = [f for f in files if not exclude.under(source, pathlib.Path(parent) / f)]
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")
                          and not (pathlib.Path(parent) / d).is_symlink())
         for name in sorted(files):
@@ -95,13 +98,13 @@ def _add(bucket, key, location):
         entry["locations"].append(location)
 
 
-def build(source, checkpoint=lambda: None):
+def build(source, checkpoint=lambda: None, exclude=None):
     """Summarize ``source`` for the reviewer. All paths are relative to ``source``."""
     source = pathlib.Path(source)
     limits, languages, dirs, manifests, pages = [], {}, {}, [], []
     entrypoints, sensitive, controls = [], {}, {}
     files, total = 0, 0
-    for path in _walk(source, checkpoint, limits):
+    for path in _walk(source, checkpoint, limits, exclude):
         relative = path.relative_to(source).as_posix()
         files += 1
         top = relative.split("/", 1)[0] if "/" in relative else "."

@@ -73,6 +73,13 @@ class ExcerptTests(unittest.TestCase):
         self.assertEqual((v["label"], v["severity"], v["cwe"], v["missing_fact"]), ("유력", "medium", ["CWE-89"], "입력 출처"))
         v = fr.parse_verdict('{"verdict":"note","reason":"테스트 코드","severity":"low","cwe":"CWE-1"}')
         self.assertEqual((v["label"], v["severity"], v["severity_basis"], v["cwe"]), ("참고", None, None, []))
+        # A sentence or a second object after the verdict (once "Extra data") no longer breaks parsing.
+        v = fr.parse_verdict('판정: {"verdict":"rejected","reason":"상수 {고정}","severity":"low"}\n참고 {"x": 1}')
+        self.assertEqual((v["verdict"], v["reason"]), ("rejected", "상수 {고정}"))
+        v = fr.parse_verdict('{"note": "draft"} {"verdict":"likely","reason":"r","severity":"high"}')
+        self.assertEqual(v["verdict"], "likely")
+        with self.assertRaisesRegex(ValueError, "해석 실패"):
+            fr.parse_verdict('{"verdict":"likely" "reason":"쉼표 누락"}')
         with self.assertRaises(ValueError):
             fr.parse_verdict('{"verdict":"maybe"}')
         with self.assertRaises(ValueError):

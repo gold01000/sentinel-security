@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import stat
 import tempfile
 import threading
@@ -274,6 +275,37 @@ class WorkbenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upload_folder([{"path": name, "data": base64.b64encode(b"x").decode()}])
 
+    def test_uploads_skip_excluded_folders(self):
+        data = base64.b64encode(b"x").decode()
+        files = [{"path": "proj/app.py", "data": data}, {"path": "proj/.venv/lib/site.py", "data": data},
+                 {"path": "proj/.security-data/settings.json", "data": data}, {"path": "proj/src/.git/HEAD", "data": data},
+                 {"path": "proj/build.py", "data": data}]
+        result = upload_folder(files)
+        uploaded = pathlib.Path(result["path"])
+        self.assertEqual((result["files"], result["skipped"]), (3 - 1, 3))
+        self.assertTrue((uploaded / "proj/build.py").exists())
+        self.assertFalse((uploaded / "proj/.security-data").exists())
+        build = upload_folder([{"path": "build/main.py", "data": data}])  # the chosen folder may be named build
+        self.assertEqual(build["files"], 1)
+        with self.assertRaises(ValueError):
+            upload_folder([{"path": "proj/node_modules/x.js", "data": data}])
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as z:
+            z.writestr("proj/main.py", "print(1)")
+            z.writestr(".venv/", "")
+            for i in range(5001):
+                z.writestr(f".venv/lib/m{i}.py", "")
+            z.writestr("proj/node_modules/a/index.js", "")
+        result = upload_zip(base64.b64encode(buffer.getvalue()).decode())
+        self.assertEqual((result["files"], result["skipped"]), (1, 5002))
+        self.assertFalse((pathlib.Path(result["path"]) / ".venv").exists())
+
+    def test_excluded_dirs_match_browser(self):
+        from security_app.storage import EXCLUDED_DIRS
+        js = (pathlib.Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+        listed = re.search(r"const EXCLUDED_DIRS = new Set\(\[([^\]]*)\]\)", js).group(1)
+        self.assertEqual(set(re.findall(r"'([^']+)'", listed)), EXCLUDED_DIRS)
+
     def test_no_redirect_and_same_origin_paths(self):
         self.assertEqual(fetch(self.site + "/redirect")["status"], 302)
         for path in ["//external.invalid", "https://external.invalid", "\\\\external.invalid"]:
@@ -334,6 +366,37 @@ class WorkbenchTests(unittest.TestCase):
             scan.stage(PRIVACY, scan.privacy_files)
             self.assertEqual(scan.checks[0]["status"], "completed")
             self.assertEqual(len(scan.findings), 1)
+
+    def test_scan_exclusions(self):
+        from security_app import exclusions
+        self.assertEqual(exclusions.clean("tests/\n# 주석\n./docs/*.md\n\nplaybooks"), ["tests", "docs/*.md", "playbooks"])
+        for bad in ("../etc", "*", "a//b", "a;rm", [f"x{i}" for i in range(51)], ["x"] * 501, 3):
+            with self.assertRaises(ValueError):
+                exclusions.clean(bad)
+        m = exclusions.Matcher(["tests", "*.min.js", "src/legacy"])
+        for path in ("security/tests/a.py", "tests", "a/b/app.min.js", "src/legacy/x.py", "proj/src/legacy"):
+            self.assertTrue(m.match(path), path)
+        for path in ("security/test_a.py", "src/legacy2/x.py", "other/x/src/legacy/y.py", "security_app/app.js"):
+            self.assertFalse(m.match(path), path)
+        with tempfile.TemporaryDirectory(dir=self.source) as td:
+            root = pathlib.Path(td, "proj")
+            (root / "tests").mkdir(parents=True)
+            (root / "app.py").write_text("contact = 'synthetic@example.test'\n")
+            (root / "tests" / "fixture.py").write_text("contact = 'synthetic@example.test'\n")
+            scan = Scan({}, {"kind": "source", "source_path": td, "skills": [PRIVACY], "exclude": ["tests"]}, {},
+                        lambda p: None, threading.Event())
+            scan.run()
+            self.assertEqual([f["location"] for f in scan.findings], ["proj/app.py"])
+            self.assertTrue(any("점검 제외 경로(tests)" in w for w in scan.warnings))
+            scan.finding(PRIVACY, "엔진 결과", "low", "proj/tests/other.py")  # e.g. Gitleaks output
+            self.assertEqual((len(scan.findings), scan.excluded_findings), (1, 1))
+            code, job = self.request("POST", "/api/jobs", {"kind": "source", "source_path": td, "skills": [PRIVACY],
+                                                           "exclude": ["tests/"]})
+            self.assertEqual((code, job["exclude"]), (201, ["tests"]))
+            self.assertEqual([f["location"] for f in self.wait_job(job["id"])["findings"]], ["proj/app.py"])
+            code, error = self.request("POST", "/api/jobs", {"kind": "source", "source_path": td, "skills": [PRIVACY],
+                                                             "exclude": ["../x"]})
+            self.assertEqual(code, 400)
 
     def test_privacy_file_job_and_persisted_report(self):
         code, created = self.request("POST", "/api/jobs", {"kind": "privacy", "source_path": str(self.source), "skills": [PRIVACY]})

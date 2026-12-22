@@ -142,10 +142,13 @@ def allowed(host, approved):
             or any(host == a or host.endswith("." + a) for a in approved))
 
 
-def source_files(source, checkpoint, limits):
+def source_files(source, checkpoint, limits, exclude=None):
     count = total = 0
     for parent, dirs, files in os.walk(source, followlinks=False):
         checkpoint()
+        if exclude:
+            dirs[:] = [d for d in dirs if not exclude.under(source, pathlib.Path(parent) / d)]
+            files[:] = [f for f in files if not exclude.under(source, pathlib.Path(parent) / f)]
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDED)
         for name in sorted(files):
             path = pathlib.Path(parent) / name
@@ -194,10 +197,10 @@ def matches(pattern, text):
         yield text.count("\n", 0, m.start()) + 1, line.strip(), m
 
 
-def audit(source, emit, approved=(), assigned_secret=None, checkpoint=lambda: None):
+def audit(source, emit, approved=(), assigned_secret=None, checkpoint=lambda: None, exclude=None):
     """source 폴더를 검사해 발견마다 emit(item, rule, title, severity, location, line, evidence, advice)을 부른다."""
     limits, files = [], 0
-    for path, location, suffix, text in source_files(source, checkpoint, limits):
+    for path, location, suffix, text in source_files(source, checkpoint, limits, exclude):
         checkpoint()
         if text is None:
             unsafe = suffix in PICKLE_MODELS

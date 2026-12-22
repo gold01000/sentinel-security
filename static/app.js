@@ -298,13 +298,21 @@ async function loadFolder(path) {
   $('select-folder').disabled = !data.path;
 }
 
+// Folders the scanners never read; same list as EXCLUDED_DIRS in security_app/storage.py.
+const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'vendor', '.venv', 'venv', '__pycache__', '.security-data', 'dist', 'build']);
+const skippedNote = (n) => n ? ` (제외 폴더 파일 ${n.toLocaleString()}개 건너뜀)` : '';
+
 async function uploadFolder(fileList) {
-  const files = [...fileList];
-  if (!files.length) return;
-  if (files.length > 5000) return toast('폴더는 최대 5,000개 파일까지 업로드할 수 있습니다.', true);
+  const all = [...fileList];
+  if (!all.length) return;
+  // The first part is the chosen folder itself; only folders inside it are dropped.
+  const files = all.filter((file) => !(file.webkitRelativePath || file.name).split('/').slice(1, -1).some((part) => EXCLUDED_DIRS.has(part)));
+  const skipped = all.length - files.length;
+  if (!files.length) return toast('점검할 파일이 없습니다. 제외 폴더(' + [...EXCLUDED_DIRS].join(', ') + ')만 있습니다.', true);
+  if (files.length > 5000) return toast(`폴더는 최대 5,000개 파일까지 업로드할 수 있습니다. 제외 폴더를 빼고도 ${files.length.toLocaleString()}개입니다.`, true);
   const total = files.reduce((sum,file) => sum + file.size, 0);
   if (total > 25*1024*1024 || files.some((file) => file.size > 20*1024*1024))
-    return toast('폴더는 전체 25 MB, 개별 파일 20 MB 이하여야 합니다.', true);
+    return toast('폴더는 전체 25 MB, 개별 파일 20 MB 이하여야 합니다(제외 폴더 빼고).', true);
   state.uploading = true; updateStartButton();
   const rootName = (files[0].webkitRelativePath || files[0].name).split('/')[0];
   $('upload-status').textContent = rootName + ' · ' + files.length + '개 파일을 읽는 중…';
@@ -318,7 +326,7 @@ async function uploadFolder(fileList) {
     $('source-path').value = result.path;
     $('selected-source').textContent = rootName + ' · 로컬 폴더 · ' + result.files + '개 파일';
     $('git-history').checked = false;
-    $('upload-status').textContent = rootName + ' · ' + result.files + '개 파일 준비 완료';
+    $('upload-status').textContent = rootName + ' · ' + result.files + '개 파일 준비 완료' + skippedNote(skipped + (result.skipped || 0));
     toast('로컬 폴더를 업로드했습니다. 점검을 시작할 수 있습니다.');
   } catch(e) { $('upload-status').textContent=e.message; toast(e.message,true); }
   finally { state.uploading=false; $('folder-upload').value=''; updateStartButton(); }
@@ -337,7 +345,7 @@ async function upload(file) {
     $('source-path').value = result.path;
     $('selected-source').textContent = file.name + (html ? ' · HTML · ' : ' · ZIP · ') + result.files + '개 파일';
     $('git-history').checked = false;
-    $('upload-status').textContent = `${file.name} · ${result.files}개 파일 준비 완료`;
+    $('upload-status').textContent = `${file.name} · ${result.files}개 파일 준비 완료` + skippedNote(result.skipped);
     toast('소스코드를 업로드했습니다. 점검을 시작할 수 있습니다.');
   } catch (e) { $('upload-status').textContent = e.message; toast(e.message,true); }
   finally { state.uploading = false; $('zip-upload').value = ''; updateStartButton(); }
@@ -365,6 +373,7 @@ async function startScan() {
   if (source && !$('source-path').value.trim()) return toast('소스코드 폴더를 선택하거나 ZIP·HTML 파일을 업로드하세요.',true);
   const options = {kind,skills,target_name:state.settings.target_name || '내 프로젝트',
     source_path:$('source-path').value.trim(),site_url:$('site-url').value.trim(),authorized:$('authorized').checked,
+    exclude:$('scan-exclude').value.split('\n').map((x) => x.trim()).filter(Boolean),
     git_history:$('git-history').checked,active_scan:kind==='web' && $('active-scan').checked,use_llm:$('use-llm').checked,
     auth_mode:$('auth-mode').value,token_a:$('token-a').value.trim(),token_b:$('token-b').value.trim(),
     username_a:$('username-a').value.trim(),password_a:$('password-a').value,
@@ -614,6 +623,17 @@ $('start-scan').addEventListener('click',startScan);
 $('save-settings').addEventListener('click',saveSettings);
 $('fetch-models').addEventListener('click',fetchModels);
 $('setting-api-format').addEventListener('change',updateApiFormat);
+// Exclusions are the operator's choice for their project, kept in this browser (never read from the uploaded source).
+function updateExcludeSummary() {
+  const n = $('scan-exclude').value.split('\n').map((x) => x.trim()).filter((x) => x && !x.startsWith('#')).length;
+  $('exclude-summary').textContent = n ? `${n}개` : '없음';
+}
+try { $('scan-exclude').value = localStorage.getItem('sentinel-scan-exclude') || ''; } catch { /* storage blocked */ }
+updateExcludeSummary();
+$('scan-exclude').addEventListener('input', () => {
+  updateExcludeSummary();
+  try { localStorage.setItem('sentinel-scan-exclude', $('scan-exclude').value); } catch { /* storage blocked */ }
+});
 $('workspace-button').addEventListener('click',()=>setView('settings'));
 $('zip-upload').addEventListener('change',(e)=>upload(e.target.files[0]));
 $('folder-upload').addEventListener('change',(e)=>uploadFolder(e.target.files));
@@ -632,6 +652,41 @@ $('password-form').addEventListener('submit',async(event)=>{
   try{ await api('/api/me/password',{current:$('pw-current').value,new:$('pw-new').value}); $('password-dialog').close(); toast('비밀번호를 변경했습니다. 다른 기기의 로그인은 종료됩니다.'); }
   catch(e){ $('pw-error').textContent=e.message; }
 });
+// Report, LLM log and CSV links fetch the file here instead of letting the browser follow the link.
+// A plain link sent with an expired session (60 minutes idle) saved a broken "report.json"; this way the
+// user sees why and is sent to the login page.
+async function downloadFile(link) {
+  if (link.dataset.busy) return;
+  link.dataset.busy = '1';
+  try {
+    const response = await fetch(link.href, {credentials:'same-origin'});
+    if (response.status === 401) {
+      toast('로그인이 만료되었습니다(60분 동안 사용하지 않음). 다시 로그인한 뒤 내려받으세요.', true);
+      setTimeout(() => location.replace('/login'), 1800);
+      return;
+    }
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try { message = (await response.json()).error || message; } catch { /* not JSON */ }
+      throw new Error(message);
+    }
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const name = (/filename="([^"]+)"/.exec(disposition) || [])[1] || link.href.split('/').pop();
+    const url = URL.createObjectURL(await response.blob());
+    const a = Object.assign(document.createElement('a'), {href:url, download:name});
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) { toast('내려받지 못했습니다: ' + e.message, true); }
+  finally { delete link.dataset.busy; }
+}
+
+document.addEventListener('click', (event) => {
+  const link = event.target.closest('a[download][href^="/api/"]');
+  if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  downloadFile(link);
+});
+
 document.addEventListener('DOMContentLoaded', boot);  // after chat.js, advisory.js and users.js have loaded
 
 $('discover-api').addEventListener('click', async () => {

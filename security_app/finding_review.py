@@ -110,10 +110,19 @@ def candidates(findings):
 def parse_verdict(text):
     """Extract the JSON verdict from model output; raises ValueError when unusable."""
     text = re.sub(r"(?s)<think>.*?</think>", "", text or "").strip()
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        raise ValueError("JSON 응답 없음")
-    data = json.loads(match.group())
+    # Read the first JSON object that decodes; models often add a sentence or a second block after it.
+    data, error = None, None
+    for match in re.finditer(r"\{", text):
+        try:
+            data, _ = json.JSONDecoder().raw_decode(text, match.start())
+        except ValueError as e:
+            error = error or e
+            continue
+        if isinstance(data, dict) and "verdict" in data:
+            break
+        data = None
+    if data is None:
+        raise ValueError(f"JSON 응답 해석 실패: {error}" if error else "JSON 응답 없음")
     verdict = str(data.get("verdict", "")).strip().lower()
     if verdict not in VERDICTS:
         raise ValueError("알 수 없는 판정: " + verdict[:40])

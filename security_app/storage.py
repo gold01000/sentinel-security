@@ -20,6 +20,16 @@ DEFAULT_SETTINGS = {"base_url": "http://localhost:3000", "api_key": "", "model":
                     # 업로드한 소스 보관 기간(일). 0: 점검이 끝나면 바로 삭제, -1: 자동 삭제 안 함
                     "upload_retention_days": 7}
 LOCK = threading.RLock()
+# Folders the scanners never read. Uploads drop them too, so a project's virtualenv, Git history or Sentinel's own
+# data folder (settings with the LLM API key, user hashes) neither fills the file limit nor lands in uploads.
+# static/app.js keeps the same list for folder uploads (tests check that they match).
+EXCLUDED_DIRS = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", ".security-data", "dist", "build"}
+
+
+def excluded_path(parts, skip_root=False):
+    """True when a file path runs through an excluded folder. ``skip_root``: the first part is the chosen folder."""
+    folders = parts[1:-1] if skip_root else parts[:-1]
+    return any(part in EXCLUDED_DIRS for part in folders)
 
 
 def prepare():
@@ -129,6 +139,7 @@ def upload_folder(files):
     folder = DATA / "uploads" / secrets.token_hex(12)
     decoded = []
     total = 0
+    skipped = 0
     try:
         for item in files:
             if not isinstance(item, dict):
@@ -142,6 +153,9 @@ def upload_folder(files):
             if (relative.is_absolute() or ".." in relative.parts or not relative.parts
                     or ":" in relative.parts[0] or any(not part for part in relative.parts)):
                 raise ValueError("폴더에 허용되지 않은 파일 경로가 있습니다.")
+            if excluded_path(relative.parts, skip_root=True):
+                skipped += 1
+                continue
             try:
                 raw = base64.b64decode(encoded, validate=True)
             except (ValueError, TypeError) as e:
@@ -152,6 +166,8 @@ def upload_folder(files):
             if total > 25 * 1024 * 1024:
                 raise ValueError("폴더 업로드 전체 크기는 최대 25 MB입니다.")
             decoded.append((relative, raw))
+        if not decoded:
+            raise ValueError("점검할 파일이 없습니다. 제외 폴더(" + ", ".join(sorted(EXCLUDED_DIRS)) + ")만 있습니다.")
         folder.mkdir(mode=0o700)
         seen = set()
         for relative, raw in decoded:
@@ -168,7 +184,7 @@ def upload_folder(files):
         if folder.exists():
             shutil.rmtree(folder)
         raise ValueError(f"폴더 업로드 실패: {e}") from e
-    return {"path": str(folder), "files": len(decoded), "bytes": total}
+    return {"path": str(folder), "files": len(decoded), "bytes": total, "skipped": skipped}
 
 def upload_zip(encoded):
     if not isinstance(encoded, str):
@@ -183,8 +199,8 @@ def upload_zip(encoded):
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             members = z.infolist()
-            if len(members) > 5000 or sum(x.file_size for x in members) > 100 * 1024 * 1024:
-                raise ValueError("압축 해제 크기 100 MB 또는 파일 수 5,000개 제한을 초과했습니다.")
+            if len(members) > 200000:
+                raise ValueError("ZIP 항목이 너무 많습니다.")
             for item in members:
                 name = item.filename.replace("\\", "/")
                 p = pathlib.PurePosixPath(name)
@@ -195,6 +211,15 @@ def upload_zip(encoded):
                     raise ValueError("ZIP의 심볼릭 링크·특수 파일은 허용하지 않습니다.")
                 if item.flag_bits & 1:
                     raise ValueError("암호화된 ZIP은 지원하지 않습니다.")
+
+            def zip_excluded(item):
+                parts = pathlib.PurePosixPath(item.filename.replace("\\", "/")).parts
+                return excluded_path(parts + ("",) if item.is_dir() else parts)  # a folder entry names itself
+
+            skipped = sum(1 for x in members if not x.is_dir() and zip_excluded(x))
+            members = [x for x in members if not zip_excluded(x)]
+            if len(members) > 5000 or sum(x.file_size for x in members) > 100 * 1024 * 1024:
+                raise ValueError("압축 해제 크기 100 MB 또는 파일 수 5,000개 제한을 초과했습니다(제외 폴더 빼고).")
             folder.mkdir(mode=0o700)
             for item in members:
                 dest = folder.joinpath(*pathlib.PurePosixPath(item.filename.replace("\\", "/")).parts)
@@ -216,4 +241,4 @@ def upload_zip(encoded):
         if folder.exists():
             shutil.rmtree(folder)
         raise ValueError(f"ZIP 업로드 실패: {e}") from e
-    return {"path": str(folder), "files": sum(1 for p in folder.rglob("*") if p.is_file())}
+    return {"path": str(folder), "files": sum(1 for p in folder.rglob("*") if p.is_file()), "skipped": skipped}

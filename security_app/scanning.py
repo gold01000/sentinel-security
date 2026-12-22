@@ -21,9 +21,9 @@ import urllib.parse
 from .catalog import (AUTH, BOLA, BOPLA, BFLA, HEADERS, CORS, PENTEST, API_TOP10, PRIVACY, TRIAGE,
                       DEPENDENCY_CONFUSION, TYPOSQUAT, MALICIOUS_NPM, MCP_AUDIT, AGENT_TOOLS, CLIENT_BUNDLE, WEB_AI, DEV_RULES,
                       BY_ENGINE, BY_ID)
-from . import client_bundle as bundle_audit, dev_rules, standards
+from . import client_bundle as bundle_audit, dev_rules, exclusions, standards
 from .network import fetch, scoped_url, origin, AuthenticatedSession
-from .storage import DATA, ROOT, resolve_source
+from .storage import DATA, EXCLUDED_DIRS, ROOT, resolve_source
 
 MAX_FINDINGS = 1000
 ZAP_LOCK = threading.Lock()
@@ -47,7 +47,6 @@ LANGUAGE_LABELS = {"python": "Python", "javascript": "JavaScript", "typescript":
                    "clojure": "Clojure", "elixir": "Elixir", "ocaml": "OCaml", "dart": "Dart", "objective-c": "Objective-C",
                    "vue": "Vue", "lua": "Lua", "perl": "Perl", "r": "R", "vb.net": "VB.NET", "groovy": "Groovy",
                    "sql": "SQL"}
-EXCLUDED_DIRS = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", ".security-data", "dist", "build"}
 SEVERITIES = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SECRET_PATTERNS = [
     ("AWS 접근 키", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
@@ -139,6 +138,16 @@ class Scan:
                         options.get("username_a", ""), options.get("password_a", ""),
                         options.get("username_b", ""), options.get("password_b", "")]
         self.stats = {"files_scanned": 0, "bytes_scanned": 0, "requests": 0, "findings_limited": False}
+        # Paths the operator left out of this scan (exclusions.py). Walkers skip them and finding() drops the rest.
+        self.exclude = exclusions.Matcher(options.get("exclude") or [])
+        self.excluded_findings = 0
+
+    def unexcluded(self, source, parent, dirs, files):
+        """``dirs`` and ``files`` of one os.walk step without the operator's excluded paths."""
+        if not self.exclude:
+            return dirs, files
+        keep = lambda name: not self.exclude.under(source, pathlib.Path(parent) / name)  # noqa: E731
+        return [d for d in dirs if keep(d)], [f for f in files if keep(f)]
 
     def checkpoint(self):
         if self.cancel.is_set():
@@ -150,6 +159,9 @@ class Scan:
 
     def finding(self, skill, title, severity, location, evidence="", recommendation="", rule="", line=None, confidence="candidate",
                 cwe=None, owasp=None, basis=None):
+        if self.exclude and self.exclude.match(location):
+            self.excluded_findings += 1
+            return
         if len(self.findings) >= MAX_FINDINGS:
             self.stats["findings_limited"] = True
             return
@@ -290,6 +302,7 @@ class Scan:
         """Count source files per language by extension (bounded walk)."""
         counts, seen = {}, 0
         for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:], files[:] = self.unexcluded(source, parent, dirs, files)
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
             for name in files:
                 lang = SOURCE_LANGUAGES.get(pathlib.Path(name).suffix.lower())
@@ -310,6 +323,9 @@ class Scan:
             cmd += ["--config", str(config)]
         for directory in semgrep_excludes(source):
             cmd += ["--exclude", directory]
+        for name in self.exclude.names:  # names only: path patterns are matched from the Git root, not the target
+            if name not in source.parts:
+                cmd += ["--exclude", name]
         cmd.append(str(source))
         code, text, err = self.command(cmd, timeout=1800)
         if code not in (0, 1):
@@ -367,6 +383,7 @@ class Scan:
         """
         htmls, too_large, total = [], [], 0
         for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:], files[:] = self.unexcluded(source, parent, dirs, files)
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
             for name in files:
                 path = pathlib.Path(parent) / name
@@ -457,6 +474,9 @@ class Scan:
         cmd = [binary, "fs", "--format", "json", "--scanners", "vuln,misconfig,secret", "--quiet"]
         for directory in sorted(EXCLUDED_DIRS):
             cmd += ["--skip-dirs", str(source / directory)]
+        for pattern in self.exclude.patterns:
+            for base in ([source / "**"] if "/" not in pattern else [source, source / "*"]):
+                cmd += ["--skip-dirs", str(base / pattern), "--skip-files", str(base / pattern)]
         cmd.append(str(source))
         code, text, _ = self.command(cmd)
         if code:
@@ -876,6 +896,7 @@ class Scan:
         source = resolve_source(self.options["source_path"])
         skipped, too_large, total, count, reached = 0, 0, 0, 0, False
         for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:], files[:] = self.unexcluded(source, parent, dirs, files)
             self.checkpoint()
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not (pathlib.Path(parent) / d).is_symlink()
                        and (pathlib.Path(parent) / d).resolve() != DATA]
@@ -1038,6 +1059,7 @@ class Scan:
         source = resolve_source(self.options["source_path"])
         count, total = 0, 0
         for root, dirs, files in os.walk(source):
+            dirs[:], files[:] = self.unexcluded(source, root, dirs, files)
             dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
             for name in files:
                 if names and name not in names:
@@ -1269,6 +1291,7 @@ class Scan:
         source = resolve_source(self.options["source_path"])
         count, total = 0, 0
         for parent, dirs, files in os.walk(source, followlinks=False):
+            dirs[:], files[:] = self.unexcluded(source, parent, dirs, files)
             self.checkpoint()
             dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and not (pathlib.Path(parent) / d).is_symlink()
                              and (pathlib.Path(parent) / d).resolve() != DATA)
@@ -1330,7 +1353,8 @@ class Scan:
                 self.finding(DEV_RULES, title, level, location, evidence, advice, f"r{item}-{rule}", line)
 
         approved = dev_rules.parse_hosts(self.settings.get("approved_hosts"))
-        files, limits = dev_rules.audit(source, emit, approved, SECRET_PATTERNS[-1][1], self.checkpoint)
+        files, limits = dev_rules.audit(source, emit, approved, SECRET_PATTERNS[-1][1], self.checkpoint,
+                                        exclude=self.exclude)
         note = (f"파일 {files}개를 6개 항목으로 검사 · 승인된 외부 서버 {len(approved)}개 적용. "
                 "Python 등 npm 이외 패키지의 라이선스와 난독화 코드는 미검사이며, 업무 목적에 맞는지는 담당자가 확인해야 합니다.")
         if limits:
@@ -1375,6 +1399,11 @@ class Scan:
         self.stage(TRIAGE, self.triage)
         if DEV_RULES in self.selected:
             self.policy = dev_rules.summarize(self.findings, self.checks)
+        if self.exclude:
+            self.stats["excluded"] = self.exclude.patterns
+            self.warnings.append("점검 제외 경로(" + ", ".join(self.exclude.patterns) + ")는 검사하지 않았습니다"
+                                 + (f". 그 경로의 엔진 결과 {self.excluded_findings}건도 뺐습니다" if self.excluded_findings else "")
+                                 + ". 미검사 범위이므로 안전하다는 뜻이 아닙니다.")
         self.publish()
 
 
