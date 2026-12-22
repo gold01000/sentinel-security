@@ -234,6 +234,7 @@ Open WebUI API 키 활성화·모델 접근 권한이 필요합니다. API 키 �
 `/chat/completions`와 `/models`를 붙여 `Authorization: Bearer <API 키>`로 호출합니다.
 
 - 모델 목록 API가 없는 서비스는 모델 ID를 직접 입력하세요.
+- 연결 확인이 실패하면 원인을 구분해 보여 줍니다: DNS(서버 이름의 IP를 찾지 못함), 인증서 검증 실패, TLS 오류(http/https·포트 불일치), 접속 거부, 시간 초과(방화벽 차단 등), 네트워크 경로 없음. Sentinel은 시스템 프록시 설정(`HTTP_PROXY` 등)을 쓰지 않으므로, 프록시를 거쳐야만 나가는 망에서는 LLM 서버로 직접 가는 경로가 필요합니다.
 - 응답의 `reasoning`(Clova·vLLM) 또는 `reasoning_content` 필드는 LLM 대화 기록에만 남깁니다.
 - 오류 응답의 `error.message`는 화면 오류 문구에 덧붙여 보여 줍니다.
 - Sentinel은 시스템 프록시 설정을 쓰지 않고 직접 접속합니다. 외부 서비스라면 이 서버에서 해당 주소의 DNS와 HTTPS 접속이 되어야 합니다.

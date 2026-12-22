@@ -1,6 +1,9 @@
 """Bounded HTTP requests: no cross-origin redirects or ambient proxy credentials."""
+import errno
 import json
 import http.cookiejar
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +35,46 @@ def scoped_url(base, path):
     if origin(result) != origin(base):
         raise ValueError("선택한 사이트 밖의 URL은 검사할 수 없습니다.")
     return result
+
+
+class ConnectionFailed(ValueError):
+    """No HTTP response at all (as opposed to an HTTP error status)."""
+
+
+UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL}
+
+
+def connection_error(exc, url):
+    """Explain why a request never got an HTTP response (DNS, TLS, refused, timeout...)."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    p = urllib.parse.urlsplit(url)
+    try:
+        port = p.port or (443 if p.scheme == "https" else 80)
+    except ValueError:
+        port = "?"
+    where = f"{p.hostname}:{port}"
+    if isinstance(reason, socket.gaierror):
+        return (f"HTTP 연결 실패: 서버 이름 {p.hostname}의 IP 주소를 찾지 못했습니다(DNS). "
+                "주소 오타를 확인하고, 이 서버에서 해당 도메인을 조회할 수 있는지(내부망 전용 도메인인지) 확인하세요.")
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        detail = getattr(reason, "verify_message", "") or getattr(reason, "reason", "") or ""
+        return (f"HTTP 연결 실패: {where} 서버의 인증서를 검증하지 못했습니다({detail}). "
+                "사설 인증서라면 이 서버의 신뢰 인증서 목록에 CA를 추가하세요.")
+    if isinstance(reason, ssl.SSLError):
+        return (f"HTTP 연결 실패: {where} 서버와 TLS 연결을 맺지 못했습니다({getattr(reason, 'reason', '') or reason}). "
+                "http/https 구분과 포트를 확인하세요.")
+    if isinstance(reason, ConnectionRefusedError):
+        return (f"HTTP 연결 실패: {where} 서버가 접속을 거부했습니다. "
+                "포트가 맞는지, 서비스가 실행 중인지, 방화벽이 막는지 확인하세요.")
+    if isinstance(reason, TimeoutError):
+        return (f"HTTP 연결 실패: {where} 서버의 응답 시간이 초과됐습니다. "
+                "방화벽이 패킷을 버리거나 서버가 응답하지 않습니다. 망 접근 허용 여부를 확인하세요.")
+    if isinstance(reason, ConnectionResetError):
+        return f"HTTP 연결 실패: {where} 서버가 연결을 끊었습니다. 프록시·방화벽·서버 로그를 확인하세요."
+    if isinstance(reason, OSError) and reason.errno in UNREACHABLE:
+        return f"HTTP 연결 실패: {where}로 가는 네트워크 경로가 없습니다. 망 연결·라우팅을 확인하세요."
+    detail = reason.strerror if isinstance(reason, OSError) and reason.strerror else str(reason)
+    return f"HTTP 연결 실패: {where} ({detail[:200]}). URL·인증서·서비스 상태를 확인하세요."
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -77,7 +120,7 @@ class AuthenticatedSession:
         except urllib.error.HTTPError as e:
             response = e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise ValueError("HTTP 연결에 실패했습니다. URL·인증서·서비스 상태를 확인하세요.") from e
+            raise ConnectionFailed(connection_error(e, url)) from e
         with response:
             data = response.read(limit + 1)
             return {"status": response.status, "headers": dict(response.headers.items()),
@@ -138,7 +181,7 @@ def fetch(url, *, headers=None, body=None, timeout=12, limit=2 * 1024 * 1024):
     except urllib.error.HTTPError as e:
         response = e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise ValueError("HTTP 연결에 실패했습니다. URL·인증서·서비스 상태를 확인하세요.") from e
+        raise ConnectionFailed(connection_error(e, url)) from e
     with response:
         data = response.read(limit + 1)
         truncated = len(data) > limit

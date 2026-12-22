@@ -3,7 +3,7 @@ import json
 from .catalog import BY_ID
 from .guide_prompts import profile
 from . import llm_log
-from .network import json_request, validate_url
+from .network import ConnectionFailed, json_request, validate_url
 from .scanning import redact, redact_tree
 from .storage import ROOT
 
@@ -26,7 +26,7 @@ def models(settings):
     try:
         data = json_request(api_url(settings, "/api/models"), settings.get("api_key", ""))
     except ValueError as e:
-        if settings.get("api_format") != "openai":
+        if settings.get("api_format") != "openai" or isinstance(e, ConnectionFailed):
             raise
         raise ValueError(f"{e} 모델 목록 API가 없는 서비스라면 모델 ID를 직접 입력하세요.") from e
     items = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
