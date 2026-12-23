@@ -16,13 +16,18 @@ import shutil
 import subprocess
 from pathlib import PureWindowsPath
 
-from .advisories import KNOWN_PRODUCTS, gpu_line, upstream_version
+from . import advisories as adv
+from .advisories import DISTRO_RE, gpu_line, upstream_version
 from .storage import DATA, LOCK, atomic_json
 
 ASSETS_FILE = DATA / "assets.json"
 TIMEOUT = 15
 MAX_MANUAL = 2000
-MAX_INVENTORY_BYTES = 8 * 1024 * 1024
+MAX_INVENTORY_BYTES = 100 * 1024 * 1024
+# Full installation lists (every package / Windows program) kept per system, so an advisory for a product
+# without matching rules can still be looked up by name. One file per system keeps assets.json small.
+PACKAGES_DIR = DATA / "packages"
+MAX_STORED_PACKAGES = 200_000
 MAX_HOSTS = 500
 # libssl carries the vulnerable code; the openssl CLI package may be absent on servers.
 DPKG_PACKAGES = [
@@ -42,8 +47,6 @@ RPM_PACKAGES = [
 NVIDIA_PACKAGES = [(r"nvidia-driver-\d{3}(?:-server)?(?:-open)?", "nvidia-driver-linux"),
                    (r"libnvidia-compute-\d{3}(?:-server)?", "nvidia-driver-linux"),
                    (r"nvidia-driver(?:-cuda)?", "nvidia-driver-linux")]
-# Distribution builds may backport fixes without changing the upstream version number.
-DISTRO_RE = re.compile(r"ubuntu|debian|deb\d|\+deb|\.el\d|\.fc\d|amzn|suse|\.sles", re.I)
 IMAGE_ENV = {"PG_VERSION": "postgresql", "PHP_VERSION": "php", "NGINX_VERSION": "nginx", "HTTPD_VERSION": "apache-httpd",
              "REDIS_VERSION": "redis", "MYSQL_VERSION": "mysql", "MARIADB_VERSION": "mariadb", "NODE_VERSION": "nodejs",
              "PYTHON_VERSION": "python", "TOMCAT_VERSION": "tomcat", "GIT_VERSION": "git", "JENKINS_VERSION": "jenkins",
@@ -82,8 +85,92 @@ def run(cmd):
     return proc.stdout if proc.returncode == 0 else None
 
 
+def packages_file(host):
+    """Per-system list file; the host name is hashed so any name (Korean, spaces) is a safe file name."""
+    name = "local" if host is None else hashlib.sha256(host.encode("utf-8")).hexdigest()[:24]
+    return PACKAGES_DIR / f"{name}.json"
+
+
+def save_packages(host, manager, items):
+    """Store one system's full list (``host`` None for this server): [[name, version, manager], ...]."""
+    items = [[str(n)[:200], str(v)[:120], str(m or "")[:12]] for n, v, m in items[:MAX_STORED_PACKAGES]]
+    record = {"host": host or "", "local": host is None, "manager": manager or "", "saved_at": now(), "items": items}
+    with LOCK:
+        PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_json(packages_file(host), record)
+
+
+def delete_packages(host):
+    with LOCK:
+        packages_file(host).unlink(missing_ok=True)
+
+
+def load_packages():
+    """All stored installation lists: [{host, local, manager, saved_at, items}]."""
+    lists = []
+    with LOCK:
+        if not PACKAGES_DIR.exists():
+            return lists
+        for path in sorted(PACKAGES_DIR.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and isinstance(record.get("items"), list):
+                lists.append(record)
+    return lists
+
+
+def custom_assets(listing):
+    """Assets of administrator-added products found in one stored installation list."""
+    local, host, manager = listing.get("local", False), listing.get("host", ""), listing.get("manager", "")
+    rules = adv.CUSTOM_RULES
+    found, seen = [], set()
+    for item in listing.get("items", []):
+        name, version = item[0], item[1] if len(item) > 1 else ""
+        mgr = (item[2] if len(item) > 2 and item[2] else "") or manager
+        kinds = ["windows"] if manager == "windows" else [mgr] if mgr in ("dpkg", "rpm") else ["dpkg", "rpm"]
+        key = next((k for kind in kinds for rx, k in rules[kind] if rx.fullmatch(name)), "")
+        if not key or (key, name) in seen:
+            continue
+        seen.add((key, name))
+        windows = manager == "windows"
+        detail = {"package": name, "manager": "windows" if windows else mgr, "custom": True}
+        if not local:
+            detail["host"] = host
+        if windows:
+            detail.update(kind="app", display_name=name)
+        a = asset(key, version, "local" if local else "import",
+                  f"{'이 서버' if local else host} · {'프로그램' if windows else '패키지'} {name}",
+                  distro=bool(DISTRO_RE.search(version)), detail=detail)
+        label = f"{'local' if local else host}-{key}-{name}"
+        a["id"] = (("auto-" if local else "import-") + re.sub(r"[^\w.-]", "_", label)[:100] + "-"
+                   + hashlib.sha256(label.encode()).hexdigest()[:10])
+        found.append(a)
+    return found
+
+
+def apply_custom(hosts=None):
+    """Recompute custom-product assets from the stored lists (all systems, or ``hosts``: names, None = this server)."""
+    lists = load_packages()
+    with LOCK:
+        data = load()
+
+        def owner(a):
+            return None if a.get("source") == "local" else (a.get("detail") or {}).get("host")
+
+        data["assets"] = [a for a in data["assets"] if not ((a.get("detail") or {}).get("custom")
+                                                            and (hosts is None or owner(a) in hosts))]
+        for listing in lists:
+            name = None if listing.get("local") else listing.get("host")
+            if hosts is None or name in hosts:
+                data["assets"] += custom_assets(listing)
+        save(data)
+    return data
+
+
 def asset(key, version, source, location, name="", distro=False, detail=None):
-    return {"id": "", "key": key, "name": name or KNOWN_PRODUCTS.get(key, (key,))[0], "version": version,
+    return {"id": "", "key": key, "name": name or adv.KNOWN_PRODUCTS.get(key, (key,))[0], "version": version,
             "source": source, "location": location, "distro": distro, "detail": detail or {}, "collected_at": now()}
 
 
@@ -97,18 +184,20 @@ def collect_packages(found, notes):
     if out is None:
         notes.append("패키지 관리자(dpkg·rpm) 조회를 하지 못했습니다.")
         return "", ""
-    seen = set()
+    seen, installed = set(), []
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) < 3 or not parts[2].startswith("ii"):
             continue
         pkg, ver = parts[0], parts[1]
+        installed.append((pkg, ver, manager))
         for pattern, key in rules:
             if re.fullmatch(pattern, pkg) and (key, ver) not in seen:
                 seen.add((key, ver))
                 found.append(asset(key, ver, "local", "이 서버 · 패키지 " + pkg, distro=bool(DISTRO_RE.search(ver)),
                                    detail={"package": pkg, "manager": manager}))
                 break
+    save_packages(None, manager, installed)
     return out, manager
 
 
@@ -239,7 +328,7 @@ def collect():
             a["id"] = "auto-" + re.sub(r"[^\w.-]", "_", f"{a['source']}-{a['key']}-{a['location']}")[:120] + f"-{i}"
         data.update(assets=found + kept, collected_at=now(), collect_notes=notes)
         save(data)
-    return data
+    return apply_custom({None})
 
 
 def clean_manual(item):
@@ -288,7 +377,7 @@ def import_csv(text):
         if len(row) < 3:
             raise ValueError(f"{n}행: 이름, 제품, 버전, 위치 순서로 입력하세요.")
         product = row[1].strip()
-        key = product if product in KNOWN_PRODUCTS else product_key(product) or re.sub(r"[^\w.-]", "-", product.lower())[:60]
+        key = product if product in adv.KNOWN_PRODUCTS else product_key(product) or re.sub(r"[^\w.-]", "-", product.lower())[:60]
         items.append({"name": row[0], "key": key, "version": row[2], "location": row[3] if len(row) > 3 else "",
                       "distro": len(row) > 4 and row[4].strip().lower() in ("1", "true", "yes", "y", "예", "배포판")})
     return add_manual(items)
@@ -587,7 +676,8 @@ def import_inventory(text, host="", file_name=""):
         raise ValueError("패키지 목록 형식을 인식하지 못했습니다. dpkg-query·dpkg -l·rpm -qa 출력이나 "
                          "Windows PowerShell 수집 결과인지 확인하세요.")
     if windows:
-        return save_import(host, info, windows_assets(info, host), "windows", "", file_name, windows=True)
+        return save_import(host, info, windows_assets(info, host), "windows", "", file_name, windows=True,
+                           listing=[(name, version, "windows") for name, version, _ in info["apps"]])
     manager = info["manager"].lower() if info["manager"].lower() in ("dpkg", "rpm") else ""
     rules = {"dpkg": DPKG_PACKAGES, "rpm": RPM_PACKAGES}.get(manager, DPKG_PACKAGES + RPM_PACKAGES)
     stamp = now()
@@ -622,10 +712,10 @@ def import_inventory(text, host="", file_name=""):
                            distro=bool(re.search(r"-\d|-[a-z]", kernel)),
                            detail={"host": host, "package": "linux-image-" + kernel, "uname": kernel,
                                    "manager": manager or ("rpm" if re.search(r"\.el\d|\.fc\d|amzn", kernel) else "dpkg")}))
-    return save_import(host, info, found, manager, kernel, file_name, stamp=stamp)
+    return save_import(host, info, found, manager, kernel, file_name, stamp=stamp, listing=info["packages"])
 
 
-def save_import(host, info, found, manager, kernel, file_name, stamp=None, windows=False):
+def save_import(host, info, found, manager, kernel, file_name, stamp=None, windows=False, listing=()):
     """Replace one server's imported assets with ``found`` and record the import summary."""
     stamp = stamp or now()
     for a in found:
@@ -648,7 +738,8 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
                           if not (a.get("source") == "import" and (a.get("detail") or {}).get("host") == host)] + found
         data["imports"] = sorted(imports + [summary], key=lambda x: x["host"].lower())
         save(data)
-    return data
+        save_packages(host, "windows" if windows else manager, list(listing))
+    return apply_custom({host})
 
 
 def delete_import(host):
@@ -659,6 +750,7 @@ def delete_import(host):
         data["imports"] = [x for x in data.get("imports", []) if x.get("host") != host]
         if len(data["imports"]) == before:
             raise ValueError("가져온 서버 목록에 없습니다.")
+        delete_packages(host)
         data["assets"] = [a for a in data["assets"]
                           if not (a.get("source") == "import" and (a.get("detail") or {}).get("host") == host)]
         save(data)

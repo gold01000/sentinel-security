@@ -17,7 +17,8 @@ from .network import validate_url
 from .scanning import tool_status
 from .storage import ROOT, DATA, LOCK, prepare, load_settings, public_settings, atomic_json, upload_zip, upload_folder, resolve_source
 from . import advisory_service, assets, auth
-from .advisories import KNOWN_PRODUCTS, STATUS_LABELS
+from . import advisories as adv, product_catalog
+from .advisories import STATUS_LABELS
 
 
 SESSION_COOKIE = "sentinel_session"
@@ -201,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.reply(200, {"status": "ok"})
             if not path.startswith("/api/"):
-                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/posture.js": "posture.js", "/ctxchat.js": "ctxchat.js", "/chat.js": "chat.js",
+                static = {"/": "index.html", "/login": "login.html", "/app.js": "app.js", "/advisory.js": "advisory.js", "/posture.js": "posture.js", "/products.js": "products.js", "/ctxchat.js": "ctxchat.js", "/chat.js": "chat.js",
                           "/users.js": "users.js", "/login.js": "login.js", "/styles.css": "styles.css",
                           "/ministry-logo.jpg": "ministry-logo.jpg"}
                 if path not in static:
@@ -244,7 +245,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.server.manager.list())
             if path == "/api/advisories":
                 return self.reply(200, {"advisories": advisory_service.list_all(),
-                                        "products": {k: v[0] for k, v in KNOWN_PRODUCTS.items()},
+                                        "products": {k: v[0] for k, v in adv.KNOWN_PRODUCTS.items()},
+                                        "builtin": list(adv.BUILTIN_PRODUCTS), "custom_products": product_catalog.read(),
                                         "result_labels": STATUS_LABELS, "action_labels": advisory_service.ACTION_STATUSES,
                                         "pdf": advisory_service.pdf_available()})
             if path == "/api/assets":
@@ -294,8 +296,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 raise ValueError("application/json 요청만 허용합니다.")
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 36 * 1024 * 1024:
+            # Package lists may be up to 100 MB of text; JSON escaping of tabs and newlines adds a little.
+            limit = 130 * 1024 * 1024 if path == "/api/assets/inventory" else 36 * 1024 * 1024
+            if length <= 0 or length > limit:
                 return self.reply(413, {"error": "요청 크기가 허용 범위를 초과했습니다."})
+            if length > 36 * 1024 * 1024:  # only an authorized user may make the server buffer a large body
+                self.guard(ROUTE_ROLES[path], mutation=True)
             self.connection.settimeout(30)
             raw = self.rfile.read(length)
             if len(raw) != length:
@@ -409,6 +415,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.audit("asset.inventory", str(latest.get("host", host))[:80],
                            str(body.get("name", ""))[:120])
                 return self.reply(201, data)
+            if path in ("/api/products", "/api/products/delete"):  # administrators only (unlisted route)
+                if path == "/api/products":
+                    product, products = product_catalog.save(body, self.user["username"])
+                    self.audit("product.save", product["key"], product["name"][:60])
+                else:
+                    products = product_catalog.delete(str(body.get("key", "")))
+                    self.audit("product.delete", str(body.get("key", ""))[:80])
+                    product = None
+                assets.apply_custom()  # every stored list, so the change applies without re-uploading
+                return self.reply(200, {"product": product, "custom_products": products,
+                                        "products": {k: v[0] for k, v in adv.KNOWN_PRODUCTS.items()}})
             if path == "/api/assets/inventory/delete":
                 self.audit("asset.inventory.delete", str(body.get("host", ""))[:80])
                 return self.reply(200, assets.delete_import(str(body.get("host", ""))))
@@ -443,6 +460,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, port=8787, host="0.0.0.0", allowed_hosts=None, secure_cookie=False):
         super().__init__((host, port), Handler)
+        product_catalog.apply()  # administrator-added advisory products
         self.allowed_hostnames = {"localhost", *(x.lower().rstrip(".") for x in (allowed_hosts or []))}
         self.sessions = auth.Sessions()
         self.secure_cookie = secure_cookie

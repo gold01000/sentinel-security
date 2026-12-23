@@ -13,7 +13,7 @@ os.environ.setdefault("SECURITY_SOURCE_ROOTS", TEST_ROOT.name)
 
 from security_app import advisories as adv
 from security_app import advisory_service as svc
-from security_app import assets
+from security_app import assets, product_catalog
 from security_app.storage import prepare
 
 MULTI = """                      Exampleware·Cisco·Linux·PHP 주요 보안
@@ -654,3 +654,210 @@ class InventoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ZABBIX = """                      Zabbix Agent 보안 업데이트 권고
+
+                                                                            [ 2026.12.10 ]
+
+➊ 대상 취약점 요약
+
+       CVE 번호                     영향 제품                       주요 영향           심각도ㆍ평가 기준
+    CVE-2026-91001            Zabbix Agent              원격 코드 실행      High, CVSS v3.1 8.8
+
+❷ 취약점별 세부 내용 및 조치 방안
+
+  가. CVE-2026-91001
+
+                     제품                   영향받는 버전                     패치 버전
+                Zabbix Agent           7.0.0 이상, 7.0.10 미만                 7.0.10
+"""
+ZABBIX_HOSTS = """# host: mon01
+# manager: dpkg
+zabbix-agent2\t1:7.0.5-1+ubuntu24.04\tii
+zabbix-agent2-plugin-postgresql\t1:7.0.5-1+ubuntu24.04\tii
+adduser\t3.137ubuntu1\tii
+"""
+
+
+class NameSearchTests(unittest.TestCase):
+    """Products outside KNOWN_PRODUCTS are looked up by name in the stored full installation lists."""
+    @classmethod
+    def setUpClass(cls):
+        prepare()
+
+    def test_search_names(self):
+        self.assertEqual(adv.default_search("Apache Log4j 2.x"), "Log4j")
+        self.assertEqual(adv.search_terms({"label": "Zabbix Agent (Linux)"}), ["zabbixagent"])
+        self.assertEqual(adv.search_terms({"label": "무시", "search": "log4j, zabbix-agent"}), ["log4j", "zabbixagent"])
+        self.assertEqual(adv.search_terms({"label": "", "search": "ab"}), [])  # too short to search
+        self.assertEqual(adv.name_match(["zabbixagent"], "zabbix-agent2"), "exact")
+        self.assertEqual(adv.name_match(["log4j"], "liblog4j2"), "exact")
+        self.assertEqual(adv.name_match(["log4j"], "liblog4j2-java"), "partial")
+        self.assertEqual(adv.name_match(["redis"], "nginx"), "")
+
+    def test_assess_by_name(self):
+        product = {"key": "", "label": "Zabbix Agent", "search": "Zabbix Agent", "cves": ["CVE-2026-91001"],
+                   "rows": [{"label": "", "affected": "7.0.0 이상, 7.0.10 미만", "fixed": "7.0.10"}]}
+        packages = [{"host": "mon01", "local": False, "manager": "dpkg",
+                     "items": [["zabbix-agent2", "1:7.0.5", "dpkg"], ["zabbix-agent2-plugin-postgresql", "1:7.0.5", "dpkg"]]},
+                    {"host": "WIN-MON", "local": False, "manager": "windows",
+                     "items": [["Zabbix Agent 2 (64-bit)", "7.0.12", "windows"]]},
+                    {"host": "", "local": True, "manager": "dpkg", "items": [["zabbix-agent", "7.0.1-1ubuntu1", "dpkg"]]}]
+        manual = [{"id": "manual-1", "key": "zabbix-agent", "name": "모니터링 에이전트", "version": "6.0.1", "source": "manual",
+                   "location": "망분리 구간", "distro": False, "detail": {}}]
+        results = {r["location"]: r for r in adv.assess({"products": [product], "references": []}, manual, packages)}
+        exact = results["mon01 · 패키지 zabbix-agent2"]
+        self.assertEqual((exact["status"], exact["target"], exact["match"]), ("affected", "7.0.10", "exact"))
+        self.assertTrue(exact["reason"].startswith("[이름 일치: zabbix-agent2]"))
+        self.assertTrue(any("mon01" in step and "zabbix-agent2" in step for step in exact["plan"]))
+        plugin = results["mon01 · 패키지 zabbix-agent2-plugin-postgresql"]
+        self.assertEqual(plugin["status"], "review")  # partial name: version alone does not decide
+        self.assertIn("버전 기준으로는 '해당'", plugin["reason"])
+        windows = results["WIN-MON · 프로그램 Zabbix Agent 2 (64-bit)"]
+        self.assertEqual(windows["status"], "review")  # name only partly matches the display name
+        local = results["이 서버 · 패키지 zabbix-agent"]
+        self.assertEqual(local["status"], "review")  # distro build: backports are possible
+        older = results["망분리 구간"]  # manual asset registered under a free product name; 6.0.1 predates every listed line
+        self.assertEqual(older["status"], "affected")
+        self.assertIn("이전 계열", older["reason"])
+        self.assertTrue(all(r["product"] == "name:zabbixagent" for r in results.values()))
+        # Nothing installed: one explicit "확인 필요" row, never a silent "해당 0건".
+        missing = adv.assess({"products": [{**product, "search": "log4j"}], "references": []}, [], packages)
+        self.assertEqual(len(missing), 1)
+        self.assertEqual((missing[0]["status"], missing[0]["location"]), ("review", "설치 정보에서 찾지 못함"))
+        self.assertIn("서버 3대", missing[0]["reason"])
+        self.assertIn("저장된 서버가 없습니다", adv.assess({"products": [{**product, "search": "log4j"}], "references": []}, [], [])[0]["reason"])
+        many = [{"host": "h", "local": False, "manager": "dpkg",
+                 "items": [[f"zabbix-agent-x{i}", "7.0.1", "dpkg"] for i in range(adv.MAX_NAME_MATCHES + 5)]}]
+        results = adv.assess({"products": [product], "references": []}, [], many)
+        self.assertEqual(len(results), adv.MAX_NAME_MATCHES + 1)
+        self.assertTrue(any("일치 305개" in r["location"] for r in results))
+
+    def test_flow_with_full_lists(self):
+        data = assets.import_inventory(ZABBIX_HOSTS, "", "packages-mon01.txt")
+        self.assertFalse(any((a.get("detail") or {}).get("host") == "mon01" for a in data["assets"]))  # no rules for it
+        stored = next(p for p in assets.load_packages() if p["host"] == "mon01")
+        self.assertEqual(len(stored["items"]), 3)
+        record = svc.create({"name": "zabbix.txt", "text": ZABBIX})
+        product = record["products"][0]
+        self.assertEqual((product["key"], product["search"]), ("", "Zabbix Agent"))
+        self.assertTrue(any("이름 'Zabbix Agent'" in w["message"] for w in record["warnings"]))
+        record = svc.update(record["id"], {"confirmed": True})  # judgeable by name, not blocked
+        record = svc.assess(record["id"], collect=False)
+        hit = next(r for r in record["assessment"]["results"] if r["location"] == "mon01 · 패키지 zabbix-agent2")
+        self.assertEqual(hit["status"], "review")  # +ubuntu build: distro backports possible
+        posture = svc.posture()
+        row = next(a for a in posture["advisories"] if a["id"] == record["id"])
+        self.assertEqual(row["products"], ["Zabbix Agent"])
+        # The search name is editable and kept; a better name finds nothing → explicit review row.
+        products = [{**product, "search": "zabbix-server"}]
+        record = svc.update(record["id"], {"products": products, "confirmed": True})
+        self.assertEqual(record["products"][0]["search"], "zabbix-server")
+        record = svc.assess(record["id"], collect=False)
+        self.assertEqual([r["location"] for r in record["assessment"]["results"]], ["설치 정보에서 찾지 못함"])
+        self.assertTrue(any(r["location"] == "설치 정보에서 찾지 못함" for r in posture_common(record["id"])))
+        with self.assertRaises(ValueError):
+            svc.update(record["id"], {"products": [{**product, "search": "bad\x01"}]})
+        svc.delete(record["id"])
+        assets.delete_import("mon01")
+        self.assertFalse(any(p["host"] == "mon01" for p in assets.load_packages()))
+
+    def test_local_collect_stores_full_list(self):
+        listing = "zabbix-agent\t1:7.0.1-1\tii \nadduser\t3.137\tii \nold\t1.0\trc \n"
+        with mock.patch.object(assets, "run", side_effect=lambda cmd: listing if cmd[0] == "dpkg-query" else None):
+            assets.collect_packages([], [])
+        local = next(p for p in assets.load_packages() if p["local"])
+        self.assertEqual([i[0] for i in local["items"]], ["zabbix-agent", "adduser"])
+
+    def test_inventory_size_limit(self):
+        self.assertEqual(assets.MAX_INVENTORY_BYTES, 100 * 1024 * 1024)
+        with mock.patch.object(assets, "MAX_INVENTORY_BYTES", 10):
+            with self.assertRaisesRegex(ValueError, "최대"):
+                assets.import_inventory(ZABBIX_HOSTS, "mon01")
+
+
+def posture_common(identifier):
+    return next(a for a in svc.posture()["advisories"] if a["id"] == identifier)["common"]
+
+
+class CatalogTests(unittest.TestCase):
+    """Administrator-added products: recognized in advisories and derived from stored lists without re-upload."""
+    @classmethod
+    def setUpClass(cls):
+        prepare()
+
+    def tearDown(self):
+        for p in product_catalog.read():
+            product_catalog.delete(p["key"])
+        assets.apply_custom()
+        for host in ("mon01", "WIN-MON"):
+            try:
+                assets.delete_import(host)
+            except ValueError:
+                pass
+
+    def test_validation(self):
+        with self.assertRaisesRegex(ValueError, "기본 제품 'OpenSSL'"):
+            product_catalog.save({"name": "OpenSSL FIPS", "aliases": ["OpenSSL FIPS"]})
+        with self.assertRaisesRegex(ValueError, "너무 넓습니다"):
+            product_catalog.save({"name": "Foo", "aliases": ["Foo Agent"], "dpkg": ["*a*"]})
+        with self.assertRaisesRegex(ValueError, "쓸 수 없습니다"):
+            product_catalog.save({"name": "Foo", "aliases": ["Foo Agent"], "dpkg": ["foo;rm"]})
+        with self.assertRaisesRegex(ValueError, "하나 이상"):
+            product_catalog.save({"name": "Foo", "aliases": []})
+        with self.assertRaisesRegex(ValueError, "수정할 수 없습니다"):
+            product_catalog.save({"key": "openssl", "name": "x", "aliases": ["Foo Agent"]})
+        with self.assertRaisesRegex(ValueError, "삭제할 수 없습니다"):
+            product_catalog.delete("openssl")
+        product, _ = product_catalog.save({"name": "Zabbix Agent", "aliases": "Zabbix Agent, Zabbix 에이전트"})
+        self.assertEqual((product["key"], product["aliases"]), ("x-zabbix-agent", ["Zabbix Agent", "Zabbix 에이전트"]))
+        with self.assertRaisesRegex(ValueError, "겹칩니다"):
+            product_catalog.save({"name": "Zabbix Agent 2", "aliases": ["zabbix  agent"]})
+        second, _ = product_catalog.save({"name": "Zabbix Agent", "aliases": ["Zabbix Proxy"]})
+        self.assertEqual(second["key"], "x-zabbix-agent-2")  # same name, distinct key
+
+    def test_recognized_and_judged_without_reupload(self):
+        assets.import_inventory(ZABBIX_HOSTS, "", "packages-mon01.txt")
+        assets.import_inventory("# manager: windows\napp\tZabbix Agent 2 (64-bit)\t7.0.12\tZabbix SIA\n", "WIN-MON")
+        record = svc.create({"name": "zabbix.txt", "text": ZABBIX})
+        self.assertEqual(record["products"][0]["key"], "")  # not in the catalog yet
+        product, _ = product_catalog.save({"name": "Zabbix Agent", "aliases": ["Zabbix Agent"],
+                                           "dpkg": ["zabbix-agent", "zabbix-agent2"], "windows": ["Zabbix Agent*"]})
+        self.assertEqual(adv.product_key("Zabbix Agent 7.0 보안 업데이트"), product["key"])
+        self.assertEqual(adv.product_key("OpenSSL for Windows Server 2022"), "openssl")  # built-ins still win
+        data = assets.apply_custom()
+        mine = {a["location"]: a for a in data["assets"] if a["key"] == product["key"] and a["source"] == "import"}
+        self.assertEqual(set(mine), {"mon01 · 패키지 zabbix-agent2", "WIN-MON · 프로그램 Zabbix Agent 2 (64-bit)"})
+        self.assertTrue(mine["mon01 · 패키지 zabbix-agent2"]["id"].startswith("import-"))
+        ids = {a["id"] for a in mine.values()}
+        # Re-importing keeps the ids (action statuses survive) and other products' assets are untouched.
+        data = assets.import_inventory(ZABBIX_HOSTS, "", "packages-mon01.txt")
+        self.assertEqual({a["id"] for a in data["assets"] if a["key"] == product["key"] and a["source"] == "import"}, ids)
+        # A new advisory is keyed at extraction; judged as a catalog product (no "[이름 일치" tag).
+        record2 = svc.create({"name": "zabbix2.txt", "text": ZABBIX.replace("91001", "91002")})
+        self.assertEqual(record2["products"][0]["key"], product["key"])
+        record2 = svc.update(record2["id"], {"confirmed": True})
+        results = svc.assess(record2["id"], collect=False)["assessment"]["results"]
+        by_loc = {r["location"]: r for r in results}
+        self.assertEqual(by_loc["mon01 · 패키지 zabbix-agent2"]["status"], "review")  # +ubuntu build: backports
+        self.assertIn("배포판", by_loc["mon01 · 패키지 zabbix-agent2"]["reason"])
+        self.assertEqual(by_loc["WIN-MON · 프로그램 Zabbix Agent 2 (64-bit)"]["status"], "patched")
+        self.assertFalse(any("[이름 일치" in r["reason"] for r in results))
+        self.assertIn("mon01", " ".join(by_loc["mon01 · 패키지 zabbix-agent2"]["plan"]))
+        # Deleting the product: its assets go, and the advisory falls back to a name search instead of "0건".
+        product_catalog.delete(product["key"])
+        data = assets.apply_custom()
+        self.assertFalse(any(a["key"] == product["key"] for a in data["assets"]))
+        results = svc.assess(record2["id"], collect=False)["assessment"]["results"]
+        self.assertTrue(results and all(r["product"].startswith("name:") for r in results))
+        for r in (record, record2):
+            svc.delete(r["id"])
+
+    def test_local_list_gets_custom_assets(self):
+        product_catalog.save({"name": "Zabbix Agent", "aliases": ["Zabbix Agent"], "dpkg": ["zabbix-agent*"]})
+        listing = "zabbix-agent\t1:7.0.1-1\tii \nadduser\t3.137\tii \n"
+        with mock.patch.object(assets, "run", side_effect=lambda cmd: listing if cmd[0] == "dpkg-query" else None):
+            data = assets.collect()
+        local = [a for a in data["assets"] if a["key"] == "x-zabbix-agent"]
+        self.assertEqual([(a["source"], a["location"]) for a in local], [("local", "이 서버 · 패키지 zabbix-agent")])

@@ -7,7 +7,7 @@ it is used for matching. Nothing here modifies systems: action plans are suggest
 import datetime
 import re
 
-KNOWN_PRODUCTS = {
+BUILTIN_PRODUCTS = {
     # key: (display name, alias regex, typo-check words)
     "gitlab": ("GitLab", r"git\s*lab", ["gitlab"]),
     "git": ("Git", r"(?<![\w-])git(?!\s*lab|hub|\w)", ["git"]),
@@ -38,7 +38,12 @@ KNOWN_PRODUCTS = {
     "nvidia-driver-linux": ("NVIDIA GPU 드라이버 (Linux)", r"GPU\s*Display\s*Driver\s*\(\s*Linux\s*\)", []),
     "nvidia-driver-windows": ("NVIDIA GPU 드라이버 (Windows)", r"GPU\s*Display\s*Driver\s*\(\s*Windows\s*\)", []),
 }
+# The catalog in use: built-ins plus administrator-added products (product_catalog.apply reassigns both).
+KNOWN_PRODUCTS = dict(BUILTIN_PRODUCTS)
+CUSTOM_RULES = {"dpkg": [], "rpm": [], "windows": []}
 # Products judged only by a person: the version in the table does not identify what is installed.
+# Distribution builds may backport fixes without changing the upstream version number.
+DISTRO_RE = re.compile(r"ubuntu|debian|deb\d|\+deb|\.el\d|\.fc\d|amzn|suse|\.sles", re.I)
 REVIEW_ONLY = {"nvidia-vgpu": "vGPU는 가상화 환경(Guest Driver·Virtual GPU Manager)별로 버전이 달라 자동 판정하지 않습니다."}
 # NVIDIA GPU product lines named in advisory rows, and how to recognize them in a GPU name.
 GPU_LINES = {"geforce": r"GeForce", "rtx": r"Quadro|\bNVS\b|\bRTX\b(?!.*GeForce)", "tesla": r"Tesla"}
@@ -504,6 +509,9 @@ def parse_advisory(text, source_name=""):
             section = line
         elif re.search(r"운영|운용", section) and re.search(r"대응|조치", section) and re.match(r"^\s*○", line):
             record["actions"].append({"text": re.sub(r"\s+", " ", line).strip(" ○"), "done": False})
+    for p in record["products"]:
+        if not p["key"]:
+            p["search"] = default_search(p["label"])
     record["warnings"] = check_consistency(record)
     return record
 
@@ -526,7 +534,11 @@ def check_consistency(record):
         warnings.append({"level": "warning", "message": "제품·버전 정보를 찾지 못한 CVE: " + ", ".join(missing)})
     for p in record.get("products", []):
         if not p.get("key"):
-            warnings.append({"level": "warning", "message": f"제품을 식별하지 못했습니다: '{p.get('label') or '이름 없음'}' — 제품을 지정하세요."})
+            search = (str(p.get("search") or "").strip() or default_search(p.get("label", ""))) if search_terms(p) else ""
+            warnings.append({"level": "warning", "message": (
+                f"Sentinel 제품 목록에 없는 제품입니다: '{p.get('label') or '이름 없음'}' — 설치 정보에서 이름 '{search}'(으)로 찾습니다. "
+                "패키지·프로그램 이름이 다르면 검색 이름을 고치세요." if search else
+                f"제품을 식별하지 못했습니다: '{p.get('label') or '이름 없음'}' — 제품을 지정하거나 검색 이름을 입력하세요.")})
         for r in p.get("rows", []):
             for issue in row_issues(r):
                 warnings.append({"level": "warning", "message": f"{p.get('label') or p.get('key')} {r.get('affected') or ''}: {issue}"})
@@ -687,13 +699,125 @@ def windows_judge(rows, asset, version):
     return "patched", f, f"{version} ≥ {label} 행의 해결 빌드 {f}" + note
 
 
-def assess(advisory, assets):
-    """Compare confirmed advisory products with assets. Returns result rows."""
+# ---------------------------------------------------------------- products outside KNOWN_PRODUCTS
+# A product Sentinel has no rules for is looked up by name in every stored installation list (full package
+# lists, Windows programs, manually registered assets). A name is weak evidence, so only a name that is the
+# package itself (zabbix-agent2 for "Zabbix Agent") is judged by version; a partial match stays "확인 필요".
+VENDOR_WORDS = {"apache", "microsoft", "oracle", "the", "gnu", "project", "foundation", "inc", "corp", "corporation",
+                "software", "ltd", "co", "llc", "and", "for", "by"}
+MAX_NAME_MATCHES = 300
+
+
+def compact(text):
+    """Lower-case letters and digits only: 'Zabbix Agent 2 (64-bit)' → 'zabbixagent264bit'."""
+    return re.sub(r"[^0-9a-z가-힣]", "", str(text or "").lower())
+
+
+def default_search(label):
+    """Readable search name for a product label: 'Apache Log4j 2.x' → 'Log4j'."""
+    text = re.sub(r"\([^)]*\)|(?<![\w])v?\d[\w.]*", " ", str(label or ""))  # (Linux), 2.x, v7.0
+    words = [w for w in re.findall(r"[A-Za-z][\w+#.-]*|[가-힣]+", text)
+             if w.lower() not in VENDOR_WORDS and not re.fullmatch(r"v?\d[\d.x]*", w, re.I)]
+    words = [w.rstrip(".-") for w in words if w.rstrip(".-")]
+    return " ".join(words)[:120] if len("".join(words)) >= 3 else str(label or "").strip()[:120]
+
+
+def search_terms(product):
+    """Compact search terms of a product without a key: its search names (comma separated) or label."""
+    text = str(product.get("search") or "").strip() or default_search(product.get("label", ""))
+    return list(dict.fromkeys(t for t in (compact(x) for x in re.split(r"[,;/]", text)) if len(t) >= 3))
+
+
+def name_match(terms, name):
+    """'exact' when the name is the product (optionally lib- prefixed or with a series digit), 'partial' when it
+    only contains it, else ''."""
+    c = compact(name)
+    best = ""
+    for t in terms:
+        if re.fullmatch(rf"(?:lib)?{re.escape(t)}\d*", c):
+            return "exact"
+        if t in c:
+            best = "partial"
+    return best
+
+
+def name_candidates(terms, assets, packages):
+    """Assets whose package, program or registered name matches ``terms``."""
+    found = []
+    for listing in packages or []:
+        host, local = listing.get("host", ""), listing.get("local", False)
+        manager = listing.get("manager", "")
+        for item in listing.get("items", []):
+            name, version = item[0], item[1] if len(item) > 1 else ""
+            kind = name_match(terms, name)
+            if not kind:
+                continue
+            windows = manager == "windows"
+            where = "이 서버" if local else host
+            detail = {"package": name, "manager": item[2] if len(item) > 2 and item[2] else manager}
+            if not local:
+                detail["host"] = host
+            if windows:
+                detail.update(kind="app", display_name=name)
+            found.append({"id": "pkg-" + re.sub(r"[^\w.-]", "_", f"{'local' if local else host}-{name}")[:140],
+                          "key": "", "name": name, "version": version, "source": "local" if local else "import",
+                          "location": f"{where} · {'프로그램' if windows else '패키지'} {name}",
+                          "distro": bool(DISTRO_RE.search(version)), "detail": detail, "match": kind})
+    for a in assets:
+        if a.get("source") == "manual" and a.get("key") not in KNOWN_PRODUCTS:
+            kind = name_match(terms, a.get("key", "")) or name_match(terms, a.get("name", ""))
+            if kind:
+                found.append({**a, "match": kind})
+    order = {"exact": 0, "partial": 1}
+    return sorted(found, key=lambda a: (order[a["match"]], a["location"]))
+
+
+def name_review_row(product, key, label, asset, location, reason):
+    return {"asset_id": f"name-{asset}-" + re.sub(r"[^\w.-]", "_", key)[:80], "asset": label, "location": location,
+            "product": key, "product_label": label, "cves": product.get("cves", []), "version": "", "source": "advisory",
+            "distro": False, "target": "", "status": "review", "reason": reason,
+            "plan": ["해당 제품을 운영하는지 확인하고, 운영 중이면 버전을 권고 표의 패치 버전과 대조",
+                     "설치 정보의 이름이 다르면 추출 결과의 '검색 이름'을 고친 뒤 [확인 완료]를 다시 저장하고 판정",
+                     "운영하지 않으면 조치 상태를 '예외'로 두고 사유(미운영)를 기록"]}
+
+
+def assess(advisory, assets, packages=None):
+    """Compare confirmed advisory products with assets. Returns result rows.
+
+    ``packages`` are the stored full installation lists ({host, local, manager, items}) used to find products
+    outside KNOWN_PRODUCTS by name.
+    """
     results = []
-    for product in advisory.get("products", []):
+    for index, product in enumerate(advisory.get("products", [])):
         key = product.get("key")
-        if not key:
-            continue
+        # A key no longer in the catalog (a deleted custom product) falls back to a name search, never to silence.
+        by_name = not key or key not in KNOWN_PRODUCTS
+        if by_name:
+            terms = search_terms(product)
+            label = product.get("label") or product.get("search") or "이름 없는 제품"
+            key = "name:" + ",".join(terms)[:60]
+            if not terms:
+                results.append(name_review_row(product, key, label, "unnamed", "제품 이름 없음",
+                                               "제품 이름이나 검색 이름이 없어 설치 정보를 검색하지 못했습니다. 추출 결과에서 제품을 지정하세요."))
+                continue
+            candidates = name_candidates(terms, assets, packages)
+            lists = len(packages or [])
+            items = sum(len(p.get("items", [])) for p in packages or [])
+            shown = ", ".join(terms)
+            if not candidates:
+                scope = (f"저장된 설치 목록(서버 {lists}대 · 패키지·프로그램 {items:,}개)과 수동 등록 자산" if lists else
+                         "수동 등록 자산 (전체 설치 목록이 저장된 서버가 없습니다. [이 서버·Docker 수집]을 다시 하거나 패키지 목록을 다시 올리세요)")
+                results.append(name_review_row(product, key, label, "notfound", "설치 정보에서 찾지 못함",
+                                               f"Sentinel 제품 목록에 없는 제품이라 이름 '{shown}'(으)로 {scope}에서 찾았지만 없습니다. "
+                                               "수집하지 않은 서버, 앱 안에 포함된 라이브러리(JAR 등), 패키지 관리자 없이 설치한 프로그램은 "
+                                               "찾지 못하므로 사용 환경을 직접 확인하세요."))
+                continue
+            if len(candidates) > MAX_NAME_MATCHES:
+                results.append(name_review_row(product, key, label, "toomany", f"일치 {len(candidates)}개 중 {MAX_NAME_MATCHES}개만 판정",
+                                               f"이름 '{shown}'과(와) 일치하는 설치 항목이 너무 많습니다. 검색 이름을 더 구체적으로 고치세요."))
+                candidates = candidates[:MAX_NAME_MATCHES]
+        else:
+            candidates = [a for a in assets if a.get("key") == key]
         if key in REVIEW_ONLY:
             label = product.get("label") or KNOWN_PRODUCTS.get(key, (key,))[0]
             rows_text = "; ".join(f"{r.get('label') or ''} {r.get('affected') or ''} → {r.get('fixed') or ''}".strip()
@@ -710,9 +834,7 @@ def assess(advisory, assets):
             fixed = row_fixed(r)
             scope, notes = parse_scope(r.get("affected", ""), fixed, r.get("label", ""))
             rows.append({"row": r, "fixed": fixed, "scope": scope, "notes": notes, "issues": row_issues(r)})
-        for asset in assets:
-            if asset.get("key") != key:
-                continue
+        for asset in candidates:
             version = upstream_version(asset.get("version"))
             res = {"asset_id": asset["id"], "asset": asset.get("name", ""), "location": asset.get("location", ""),
                    "product": key, "product_label": product.get("label") or KNOWN_PRODUCTS.get(key, (key,))[0],
@@ -777,6 +899,16 @@ def assess(advisory, assets):
                                      f"지원 계열의 최신 버전({res['target'] or '공급사 확인'})으로 업데이트가 필요합니다.")
                 else:
                     res["status"], res["reason"] = "review", f"{version}이(가) 권고문 표의 어느 계열에도 해당하지 않습니다."
+            if by_name:
+                res["product_label"] = product.get("label") or asset.get("name", "")
+                res["match"] = asset["match"]
+                res["product_index"] = index
+                res["manager"] = (asset.get("detail") or {}).get("manager", "")
+                res["reason"] = f"[이름 일치: {asset.get('name', '')}] " + res["reason"]
+                if asset["match"] == "partial" and res["status"] != "review":
+                    res["reason"] += (f" 버전 기준으로는 '{STATUS_LABELS[res['status']]}'이지만 이름이 일부만 일치해 "
+                                      "같은 제품인지(예: 다른 제품의 연동 라이브러리) 확인이 필요합니다.")
+                    res["status"] = "review"
             if res["distro"] and res["status"] == "affected":
                 res["status"] = "review"
                 res["reason"] += (" 단, Windows에 포함된 OpenSSH는 Windows 업데이트로 수정이 반영되어도 버전 번호가 그대로일 수 있어 "
@@ -864,7 +996,8 @@ def action_plan(res, asset, advisory):
     elif asset.get("source") == "local":
         steps += [f"공식 배포처에서 {target} 이상 설치", "설치 후 Sentinel에서 [다시 판정]"]
     elif asset.get("source") == "import":
-        steps += [f"[{detail.get('host', '')}] {target} 이상으로 업데이트",
+        pkg = f"{detail['package']}을(를) " if detail.get("package") else ""
+        steps += [f"[{detail.get('host', '')}] {pkg}{target} 이상으로 업데이트",
                   "업데이트 후 패키지 목록을 다시 받아 업로드하고 [등록 자산으로만 판정]"]
     else:
         steps += [f"공급사 보안 업데이트 적용: {target} 이상",

@@ -280,8 +280,14 @@ def clean_products(products):
             if row["affected"] and not adv.VER_EXPR_RE.search(row["affected"]):
                 raise ValueError(f"영향 버전 '{row['affected']}'을(를) 해석할 수 없습니다. 예: 16.16 미만, 19.2.0 이상, 19.2.8 미만")
             clean_rows.append(row)
-        out.append({"key": key, "label": str(p.get("label", "")).strip()[:120], "cves": list(dict.fromkeys(cves)),
-                    "rows": clean_rows})
+        search = str(p.get("search", "") or "").strip()[:200]
+        if any(ord(ch) < 32 for ch in search):
+            raise ValueError("제어 문자는 입력할 수 없습니다.")
+        item = {"key": key, "label": str(p.get("label", "")).strip()[:120], "cves": list(dict.fromkeys(cves)),
+                "rows": clean_rows}
+        if not key:
+            item["search"] = search
+        out.append(item)
     return out
 
 
@@ -315,8 +321,8 @@ NO_PRODUCTS = ("판정할 제품이 없습니다. 추출 결과에 제품과 영
 
 
 def judgeable(record):
-    """True when at least one product names a known product key."""
-    return any(p.get("key") for p in record.get("products") or [])
+    """True when at least one product names a known product key or can be searched for by name."""
+    return any(p.get("key") or adv.search_terms(p) for p in record.get("products") or [])
 
 
 def assess(identifier, collect=True):
@@ -326,7 +332,7 @@ def assess(identifier, collect=True):
     if not judgeable(record):
         raise ValueError(NO_PRODUCTS)
     inventory = assets.collect() if collect else assets.load()
-    results = adv.assess(record, inventory["assets"])
+    results = adv.assess(record, inventory["assets"], assets.load_packages())
     previous = {adv.result_key(r): r["status"] for r in ((record.get("assessment") or {}).get("results") or [])}
     statuses = record.setdefault("statuses", {})
     for r in results:
@@ -458,13 +464,13 @@ def posture():
             host = host_of(r, hosts_by_asset)
             if host:
                 grouped.setdefault(host, []).append(item)
-            elif r.get("asset_id", "").startswith("review-only-"):
+            elif r.get("asset_id", "").startswith(("review-only-", "name-")):
                 common.append(item)
         row = {"id": record["id"], "title": record.get("title", ""), "date": record.get("date", ""),
                "cves": len(record.get("cves", [])), "confirmed": bool(record.get("confirmed")),
                "assessed_at": assessed, "common": common,
                "products": [p.get("label") or adv.KNOWN_PRODUCTS.get(p.get("key"), (p.get("key") or "",))[0]
-                            for p in record.get("products") or [] if p.get("key")][:8]}
+                            for p in record.get("products") or [] if p.get("key") or adv.search_terms(p)][:8]}
         advisories.append(row)
         if not assessed:
             continue
@@ -506,7 +512,7 @@ def chat_context(identifier):
                 "심각도": dict(list((record.get("severity") or {}).items())[:30]),
                 "사람 확인 완료": bool(record.get("confirmed")),
                 "추출 경고": [w.get("message", "") for w in record.get("warnings") or []][:20],
-                "제품": [{k: p.get(k) for k in ("label", "key", "affected", "fixed", "rows") if p.get(k)}
+                "제품": [{k: p.get(k) for k in ("label", "key", "search", "affected", "fixed", "rows") if p.get(k)}
                        for p in record.get("products") or []][:30],
                 "권고 조치사항": [{"내용": x.get("text", ""), "완료": bool(x.get("done"))} for x in record.get("actions") or []][:30],
                 "참고 URL": [x.get("url") for x in record.get("references") or []][:20]},

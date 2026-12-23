@@ -159,6 +159,8 @@ class AuthHttpTests(unittest.TestCase):
         self.assertEqual(operator.call("POST", "/api/settings", {})[0], 403)
         self.assertEqual(operator.call("GET", "/api/users")[0], 403)
         self.assertEqual(operator.call("POST", "/api/advisories/" + "a" * 24 + "/delete", {})[0], 403)
+        self.assertEqual(operator.call("POST", "/api/products", {"name": "Zabbix Agent", "aliases": ["Zabbix Agent"]})[0], 403)
+        self.assertEqual(operator.call("POST", "/api/products/delete", {"key": "x-zabbix-agent"})[0], 403)
         status, data, _, _ = operator.call("POST", "/api/advisories", {"text": "테스트 권고문 " * 10})
         self.assertEqual(status, 201, data)
         self.assertEqual(data["created_by"], "http-operator")

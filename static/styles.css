@@ -107,6 +107,8 @@
 .adv-section-head .subtle-label{margin-left:auto}
 .adv-product{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:12px;background:#fcfdfd}
 .adv-product-head{display:grid;grid-template-columns:1fr 1fr 1.4fr auto;gap:8px;align-items:center;margin-bottom:8px}
+.adv-product-head.has-search{grid-template-columns:1.2fr 1fr 1fr 1.2fr auto}
+.adv-product-head input[data-f="search"]{border-style:dashed;background:#f7fbf9}
 .adv-product-head select,.adv-product-head input,.adv-edit input{padding:8px 10px;font-size:12px}
 .adv-buttons{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px}
 .adv-buttons .checkbox-line{margin:0}
@@ -213,3 +215,6 @@ body.role-viewer [data-min-role="operator"],body.role-viewer [data-min-role="adm
 body.ctx-chatting .main{padding-right:400px}
 body.ctx-chatting .job-banner{flex-wrap:wrap}body.ctx-chatting .job-banner>div:nth-child(2){flex:1 1 240px;min-width:0}
 @media(max-width:1150px){.chat-panel.ctx-chat{inset:0;width:auto;border:0}body.ctx-chatting .main{padding-right:0}}
+.product-buttons{display:flex;gap:6px;align-items:center}
+.adv-register{display:block;margin-top:6px;font-size:12px}
+#product-admin input{margin-bottom:4px}

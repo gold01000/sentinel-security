@@ -10,6 +10,7 @@
   <script defer src="/chat.js"></script>
   <script defer src="/advisory.js"></script>
   <script defer src="/posture.js"></script>
+  <script defer src="/products.js"></script>
   <script defer src="/ctxchat.js"></script>
   <script defer src="/users.js"></script>
 </head>
@@ -161,7 +162,7 @@ $out | Out-File -Encoding utf8 &quot;packages-$env:COMPUTERNAME.txt&quot;
                     <p class="field-hint">설치 프로그램 목록(Git, OpenSSL, PostgreSQL, MySQL, MariaDB, Tomcat, Node.js, Python, Jenkins, Redis), Program Files 안의 OpenSSL DLL 파일 버전, NVIDIA GPU 드라이버 버전, Windows 빌드(UBR 포함), .NET Framework(ASP.NET System.Web.dll) 버전, IIS 버전과 ASP.NET 기능 설치 여부, OpenSSH 버전을 읽습니다. 관리자 권한은 필요 없으며, 권한이 없는 폴더는 오류 없이 건너뛰고 개수만 알려 줍니다. 관리자 PowerShell로 실행하면 더 많은 폴더를 확인합니다. 프로그램 안에 들어 있는 OpenSSL은 해당 프로그램 이름으로 표시됩니다. Windows 자체 보안 업데이트(KB)는 판정하지 않습니다.</p>
                     <label for="inv-host">서버 이름 <small>비우면 파일의 '# host:' 값을 사용합니다. 같은 이름으로 다시 올리면 바뀐 목록으로 교체합니다.</small></label><input id="inv-host" placeholder="예: 대외 웹서버 web01">
                     <label for="inv-file" class="button secondary">패키지 목록 파일 선택</label><input id="inv-file" type="file" accept=".txt,.log,.lst,.csv,text/plain" hidden>
-                    <p id="inv-status" class="field-hint">TXT, 최대 8 MB</p>
+                    <p id="inv-status" class="field-hint">TXT, 최대 100 MB</p>
                   </div></details>
                   <details class="api-details" data-min-role="operator"><summary>자산 직접 등록 <span>다른 서버·네트워크 장비</span></summary><div class="details-body">
                     <div class="two-columns"><div><label for="asset-key">제품</label><select id="asset-key"></select></div><div><label for="asset-version">버전</label><input id="asset-version" placeholder="예: 9.20.4.10"></div></div>
@@ -169,6 +170,19 @@ $out | Out-File -Encoding utf8 &quot;packages-$env:COMPUTERNAME.txt&quot;
                     <label class="checkbox-line"><input type="checkbox" id="asset-distro"><span>배포판 패키지<small>Ubuntu·RHEL 패키지처럼 보안 수정이 역포팅될 수 있으면 선택</small></span></label>
                     <button class="button secondary" id="asset-add">등록</button>
                     <label for="asset-csv">CSV 가져오기 <small>이름, 제품, 버전, 위치[, 배포판]</small></label><textarea id="asset-csv" rows="4" placeholder="본부 방화벽,cisco-asa,9.20.4.10,전산실&#10;개발 GitLab,GitLab,19.3.2,10.0.0.20"></textarea><button class="button secondary" id="asset-import">CSV 가져오기</button>
+                  </div></details>
+                  <details class="api-details" data-min-role="admin" id="product-admin"><summary>판정 제품 관리 <span id="product-count">관리자</span></summary><div class="details-body">
+                    <p class="field-hint">기본 제품 외에 운영 중인 제품을 추가하면 권고문에서 자동으로 인식하고, 수집·가져온 모든 서버의 전체 패키지 목록에서 찾아 판정합니다. 목록을 다시 올릴 필요는 없습니다.</p>
+                    <div id="product-list"></div>
+                    <h3 class="adv-imports-title" id="product-form-title">제품 추가</h3>
+                    <input type="hidden" id="product-key">
+                    <label for="product-name">제품 이름</label><input id="product-name" maxlength="60" placeholder="예: Zabbix Agent">
+                    <label for="product-aliases">권고문 표기 <small>권고문 표에 쓰이는 이름, 쉼표로 구분</small></label><input id="product-aliases" placeholder="예: Zabbix Agent, Zabbix 에이전트">
+                    <label for="product-dpkg">Ubuntu·Debian 패키지 <small>* ? 와일드카드, 쉼표로 구분</small></label><input id="product-dpkg" placeholder="예: zabbix-agent, zabbix-agent2">
+                    <label for="product-rpm">RHEL 계열 패키지</label><input id="product-rpm" placeholder="예: zabbix-agent*">
+                    <label for="product-windows">Windows 프로그램 <small>설치 프로그램 표시 이름</small></label><input id="product-windows" placeholder="예: Zabbix Agent*">
+                    <p class="field-hint" id="product-link"></p>
+                    <div class="adv-buttons"><button class="button primary" id="product-save">제품 저장</button><button class="button secondary hidden" id="product-cancel">취소</button></div>
                   </div></details>
                 </div>
               </section>
