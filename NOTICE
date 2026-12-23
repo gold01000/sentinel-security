@@ -1,0 +1,8 @@
+Sentinel Security
+Copyright 2026 gold01000
+
+This product includes third-party material under its own license:
+- playbooks/: skill documents from mukul975/Anthropic-Cybersecurity-Skills (Apache License 2.0).
+  See playbooks/NOTICE.md and the LICENSE files in playbooks/.
+- rules/retire/: retire.js vulnerability database (Apache License 2.0).
+  See rules/retire/LICENSE and rules/retire/SOURCE.md.
