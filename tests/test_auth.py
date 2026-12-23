@@ -155,6 +155,8 @@ class AuthHttpTests(unittest.TestCase):
         self.assertEqual(viewer.call("GET", "/api/advisories")[0], 200)
         self.assertEqual(viewer.call("POST", "/api/jobs", {"kind": "source"})[0], 403)
         self.assertEqual(viewer.call("POST", "/api/assets/collect", {})[0], 403)
+        self.assertEqual(viewer.call("POST", "/api/assets/inventory/rename", {"host": "a", "new_host": "b"})[0], 403)
+        self.assertEqual(operator.call("POST", "/api/assets/inventory/rename", {"host": "없는서버", "new_host": "b"})[0], 400)
         self.assertEqual(viewer.call("GET", "/api/sources")[0], 403)
         self.assertEqual(operator.call("POST", "/api/settings", {})[0], 403)
         self.assertEqual(operator.call("GET", "/api/users")[0], 403)

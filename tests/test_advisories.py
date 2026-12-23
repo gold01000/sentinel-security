@@ -861,3 +861,47 @@ class CatalogTests(unittest.TestCase):
             data = assets.collect()
         local = [a for a in data["assets"] if a["key"] == "x-zabbix-agent"]
         self.assertEqual([(a["source"], a["location"]) for a in local], [("local", "이 서버 · 패키지 zabbix-agent")])
+
+
+class RenameTests(unittest.TestCase):
+    """Renaming an imported server keeps its assets, full list, assessment results and action statuses."""
+    @classmethod
+    def setUpClass(cls):
+        prepare()
+
+    def test_rename_carries_everything(self):
+        assets.import_inventory("# host: db-host-7f3a\n" + RPM_QA, "")
+        record = svc.create({"name": "openssl.txt", "text": OPENSSL})
+        record = svc.update(record["id"], {"confirmed": True})
+        record = svc.assess(record["id"], collect=False)
+        res = next(r for r in record["assessment"]["results"] if r["location"].startswith("db-host-7f3a · "))
+        svc.set_status(record["id"], {"key": adv.result_key(res), "status": "in_progress", "note": "패치 일정 협의"})
+        with self.assertRaisesRegex(ValueError, "새 서버 이름"):
+            svc.rename_system("db-host-7f3a", "  ")
+        assets.import_inventory(RPM_QA, "web-x")
+        with self.assertRaisesRegex(ValueError, "이미 있습니다"):
+            svc.rename_system("db-host-7f3a", "WEB-X")
+        assets.delete_import("web-x")
+
+        data = svc.rename_system("db-host-7f3a", "인사DB 서버")
+        mine = [a for a in data["assets"] if (a.get("detail") or {}).get("host") == "인사DB 서버"]
+        self.assertTrue(mine and all(a["location"].startswith("인사DB 서버 · ") for a in mine))
+        self.assertFalse(any("db-host-7f3a" in a["id"] for a in data["assets"]))
+        summary = next(x for x in data["imports"] if x["host"] == "인사DB 서버")
+        self.assertEqual(summary["file_host"], "db-host-7f3a")
+        self.assertEqual({p["host"] for p in assets.load_packages() if not p.get("local")} & {"인사DB 서버", "db-host-7f3a"},
+                         {"인사DB 서버"})
+        record = svc.load(record["id"])
+        moved = next(r for r in record["assessment"]["results"] if r["location"].startswith("인사DB 서버 · "))
+        self.assertTrue(all("db-host-7f3a" not in s for s in moved["plan"]))
+        self.assertEqual(record["statuses"][adv.result_key(moved)]["note"], "패치 일정 협의")
+        # Re-assessing keeps the status: the asset ids match the new name.
+        record = svc.assess(record["id"], collect=False)
+        self.assertIn(adv.result_key(moved), {adv.result_key(r) for r in record["assessment"]["results"]})
+        # A later upload named only by its '# host:' line lands on the renamed server, not a new one.
+        data = assets.import_inventory("# host: db-host-7f3a\n" + RPM_QA, "")
+        self.assertEqual([x["host"] for x in data["imports"] if "db-host" in x["host"] or "인사DB" in x["host"]], ["인사DB 서버"])
+        posture_hosts = {s["host"] for s in svc.posture()["systems"]}
+        self.assertIn("인사DB 서버", posture_hosts)
+        svc.delete(record["id"])
+        assets.delete_import("인사DB 서버")

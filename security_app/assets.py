@@ -121,6 +121,17 @@ def load_packages():
     return lists
 
 
+def import_asset_id(host, a):
+    """Stable id of an imported asset: action statuses are keyed by it, so the same server's list uploaded
+    again keeps them. Windows paths and custom products get a hash suffix (long or near-identical labels)."""
+    detail = a.get("detail") or {}
+    label = f"{host}-{a['key']}-{detail.get('package', '')}"
+    aid = "import-" + re.sub(r"[^\w.-]", "_", label)[:140]
+    if detail.get("manager") == "windows" or detail.get("custom"):
+        aid = aid[:100] + "-" + hashlib.sha256(label.encode()).hexdigest()[:10]
+    return aid
+
+
 def custom_assets(listing):
     """Assets of administrator-added products found in one stored installation list."""
     local, host, manager = listing.get("local", False), listing.get("host", ""), listing.get("manager", "")
@@ -143,9 +154,11 @@ def custom_assets(listing):
         a = asset(key, version, "local" if local else "import",
                   f"{'이 서버' if local else host} · {'프로그램' if windows else '패키지'} {name}",
                   distro=bool(DISTRO_RE.search(version)), detail=detail)
-        label = f"{'local' if local else host}-{key}-{name}"
-        a["id"] = (("auto-" if local else "import-") + re.sub(r"[^\w.-]", "_", label)[:100] + "-"
-                   + hashlib.sha256(label.encode()).hexdigest()[:10])
+        if local:
+            label = f"local-{key}-{name}"
+            a["id"] = "auto-" + re.sub(r"[^\w.-]", "_", label)[:100] + "-" + hashlib.sha256(label.encode()).hexdigest()[:10]
+        else:
+            a["id"] = import_asset_id(host, a)
         found.append(a)
     return found
 
@@ -669,7 +682,9 @@ def import_inventory(text, host="", file_name=""):
         raise ValueError(f"패키지 목록은 최대 {MAX_INVENTORY_BYTES // 1024 // 1024} MB입니다.")
     windows = bool(WINDOWS_RE.search(text[:200000]))
     info = parse_windows(text) if windows else parse_inventory(text)
-    host = clean_host(host) or clean_host(info["host"])
+    file_host = clean_host(info["host"])
+    host = clean_host(host) or current_name(file_host)
+    info["file_host"] = file_host
     if not host:
         raise ValueError("서버 이름을 입력하세요. 파일에 '# host:' 줄이 있으면 자동으로 사용합니다.")
     if not info["packages"] and not info["kernel"]:
@@ -720,12 +735,8 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
     stamp = stamp or now()
     for a in found:
         a["collected_at"] = stamp
-        # Stable ids keep per-asset action statuses when the same server's list is uploaded again.
-        label = f"{host}-{a['key']}-{a['detail']['package']}"
-        a["id"] = "import-" + re.sub(r"[^\w.-]", "_", label)[:140]
-        if windows:  # Windows folders are long and may differ only near the end
-            a["id"] = a["id"][:100] + "-" + hashlib.sha256(label.encode()).hexdigest()[:10]
-    summary = {"host": host, "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
+        a["id"] = import_asset_id(host, a)
+    summary = {"host": host, "file_host": info.get("file_host", ""), "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
                "kernel": kernel[:80], "manager": manager or "", "packages": len(info["packages"]),
                "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"],
                "unverified": info.get("unverified", [])}
@@ -740,6 +751,57 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
         save(data)
         save_packages(host, "windows" if windows else manager, list(listing))
     return apply_custom({host})
+
+
+def current_name(file_host):
+    """The server a list's '# host:' name belongs to: itself, or the server it was renamed to."""
+    if not file_host:
+        return ""
+    imports = load().get("imports", [])
+    if any(x["host"] == file_host for x in imports):
+        return file_host
+    return next((x["host"] for x in imports if x.get("file_host") == file_host), file_host)
+
+
+def rename_import(old, new):
+    """Rename an imported server everywhere assets keep its name. Returns (data, {old asset id: new id})."""
+    old, new = clean_host(old), clean_host(new)
+    if not new:
+        raise ValueError("새 서버 이름을 입력하세요.")
+    with LOCK:
+        data = load()
+        imports = data.get("imports", [])
+        summary = next((x for x in imports if x["host"] == old), None)
+        if summary is None:
+            raise ValueError("가져온 서버 목록에 없습니다.")
+        if new == old:
+            return data, {}
+        if any(x["host"].lower() == new.lower() for x in imports if x is not summary):
+            raise ValueError(f"'{new}' 서버가 이미 있습니다. 다른 이름을 쓰거나 그 서버를 먼저 삭제하세요.")
+        id_map = {}
+        for a in data["assets"]:
+            detail = a.get("detail") or {}
+            if a.get("source") == "import" and detail.get("host") == old:
+                detail["host"] = new
+                if a.get("location", "").startswith(old + " · "):
+                    a["location"] = new + a["location"][len(old):]
+                aid = import_asset_id(new, a)
+                id_map[a["id"]], a["id"] = aid, aid
+        summary["file_host"] = summary.get("file_host") or old  # later uploads named by hostname still land here
+        summary["host"] = new
+        data["imports"] = sorted(imports, key=lambda x: x["host"].lower())
+        source = packages_file(old)
+        if source.exists():
+            try:
+                record = json.loads(source.read_text(encoding="utf-8"))
+                record["host"] = new
+                atomic_json(packages_file(new), record)
+                if packages_file(new) != source:
+                    source.unlink()
+            except (OSError, ValueError):
+                pass
+        save(data)
+    return data, id_map
 
 
 def delete_import(host):

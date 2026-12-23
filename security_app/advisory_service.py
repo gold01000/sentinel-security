@@ -570,3 +570,36 @@ def posture_context(host=None, advisory_id=None):
                                                                if a["id"] == advisory_id), "전체"),
                             "항목": focus[:CHAT_RESULTS]}
     return context
+
+
+def rename_system(old, new):
+    """Rename an imported server and carry its assessment results and action statuses over to the new name."""
+    data, id_map = assets.rename_import(old, new)
+    old, new = assets.clean_host(old), assets.clean_host(new)
+    if not id_map and old == new:
+        return data
+    prefix = old + " · "
+    with LOCK:
+        for record in all_records():
+            changed, result_map = False, {}
+            for r in (record.get("assessment") or {}).get("results") or []:
+                if r.get("source") != "import" or not str(r.get("location", "")).startswith(prefix):
+                    continue
+                aid = r.get("asset_id", "")
+                if aid in id_map:
+                    result_map[aid] = id_map[aid]
+                elif aid.startswith("pkg-"):  # found by name search: id built from host and package name
+                    result_map[aid] = "pkg-" + re.sub(r"[^\w.-]", "_", f"{new}-{r.get('asset', '')}")[:140]
+                r["asset_id"] = result_map.get(aid, aid)
+                r["location"] = new + r["location"][len(old):]
+                r["plan"] = [s.replace(f"[{old}]", f"[{new}]") for s in r.get("plan") or []]
+                changed = True
+            statuses = record.get("statuses") or {}
+            for key in list(statuses):
+                aid, sep, product = key.partition("|")
+                if sep and aid in result_map:
+                    statuses[result_map[aid] + "|" + product] = statuses.pop(key)
+                    changed = True
+            if changed:
+                save(record)
+    return data

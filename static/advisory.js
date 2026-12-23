@@ -56,7 +56,7 @@ function renderAssets() {
   const perHost = {};  // counted from assets: imports record built-in matches only, products added later count too
   for (const a of list) if (a.source === 'import' && a.detail && a.detail.host) perHost[a.detail.host] = (perHost[a.detail.host] || 0) + 1;
   $('asset-imports').innerHTML = (data.imports || []).length ? '<h3 class="adv-imports-title">가져온 서버</h3>' + data.imports.map((x) =>
-    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && (x.manager === 'windows' ? 'Windows 항목 ' : x.manager + ' 패키지 ') + x.packages + '개', '대상 제품 ' + (perHost[x.host] || 0) + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small></div><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div>`).join('') : '';
+    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && (x.manager === 'windows' ? 'Windows 항목 ' : x.manager + ' 패키지 ') + x.packages + '개', '대상 제품 ' + (perHost[x.host] || 0) + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small>${x.file_host && x.file_host !== x.host ? `<small>파일의 호스트 이름: ${escapeHTML(x.file_host)}</small>` : ''}</div><div class="product-buttons"><button class="text-button" data-min-role="operator" data-import-rename="${escapeHTML(x.host)}">이름 변경</button><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div></div>`).join('') : '';
   $('asset-table').innerHTML = list.length ? `<table class="result-table adv-table adv-assets"><thead><tr><th>제품 · 위치</th><th>버전</th><th></th></tr></thead><tbody>` + list.map((a) =>
     `<tr><td class="adv-wrap"><strong>${escapeHTML(adv.products[a.key] || a.key)}</strong>${a.name && a.name !== (adv.products[a.key] || a.key) ? ` · ${escapeHTML(a.name)}` : ''}<small>${escapeHTML(a.location)}</small></td><td class="adv-wrap">${escapeHTML(a.version)}${a.distro ? '<small>배포판 패키지</small>' : ''}</td><td>${a.source === 'manual' ? `<button class="icon-button adv-x" data-min-role="operator" data-asset-delete="${escapeHTML(a.id)}" aria-label="자산 삭제" title="삭제">×</button>` : ''}</td></tr>`).join('') + '</tbody></table>' : '<p class="folder-empty">자산이 없습니다. 수집하거나 직접 등록하세요.</p>';
 }
@@ -233,6 +233,16 @@ document.addEventListener('DOMContentLoaded', () => {
       if (imp.dataset.confirm !== '1') { imp.dataset.confirm = '1'; imp.textContent = '삭제?'; return; }
       adv.assets = await api('/api/assets/inventory/delete', {host: imp.dataset.importDelete}); renderAssets(); toast('가져온 서버 자산을 삭제했습니다.');
     });
+    const ren = t.closest('[data-import-rename]');
+    if (ren) {
+      const old = ren.dataset.importRename;
+      const name = prompt(`'${old}' 서버의 새 이름을 입력하세요. 판정 결과와 조치 상태도 새 이름으로 옮깁니다.`, old);
+      if (name === null || !name.trim() || name.trim() === old) return;
+      return advRun(async () => {
+        adv.assets = await api('/api/assets/inventory/rename', {host: old, new_host: name.trim()});
+        await advisoryOpen(); toast(`서버 이름을 '${name.trim()}'(으)로 바꿨습니다.`);
+      });
+    }
     const del = t.closest('[data-asset-delete]');
     if (del) return advRun(async () => { adv.assets = await api('/api/assets/delete', {id: del.dataset.assetDelete}); renderAssets(); });
     if (t.closest('[data-dup-open]')) return advRun(openDuplicates);

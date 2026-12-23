@@ -215,6 +215,6 @@ body.role-viewer [data-min-role="operator"],body.role-viewer [data-min-role="adm
 body.ctx-chatting .main{padding-right:400px}
 body.ctx-chatting .job-banner{flex-wrap:wrap}body.ctx-chatting .job-banner>div:nth-child(2){flex:1 1 240px;min-width:0}
 @media(max-width:1150px){.chat-panel.ctx-chat{inset:0;width:auto;border:0}body.ctx-chatting .main{padding-right:0}}
-.product-buttons{display:flex;gap:6px;align-items:center}
+.product-buttons{display:flex;gap:6px;align-items:center;flex-shrink:0;white-space:nowrap}
 .adv-register{display:block;margin-top:6px;font-size:12px}
 #product-admin input{margin-bottom:4px}

@@ -27,6 +27,7 @@ ROUTE_ROLES = {"/api/settings": "admin", "/api/models": "admin", "/api/discovery
                "/api/jobs": "operator", "/api/advisories": "operator", "/api/advisories/merge": "admin", "/api/assets/collect": "operator",
                "/api/assets": "operator", "/api/assets/import": "operator", "/api/assets/delete": "operator",
                "/api/assets/inventory": "operator", "/api/assets/inventory/delete": "operator",
+               "/api/assets/inventory/rename": "operator",
                "/api/users": "admin", "/api/users/update": "admin", "/api/users/delete": "admin"}
 API_FORMATS = ("openwebui", "openai")
 PREFIX_ROLES = [("/api/advisories/", "operator"), ("/api/jobs/", "operator")]
@@ -426,6 +427,11 @@ class Handler(BaseHTTPRequestHandler):
                 assets.apply_custom()  # every stored list, so the change applies without re-uploading
                 return self.reply(200, {"product": product, "custom_products": products,
                                         "products": {k: v[0] for k, v in adv.KNOWN_PRODUCTS.items()}})
+            if path == "/api/assets/inventory/rename":
+                old, new = str(body.get("host", "")), str(body.get("new_host", ""))
+                data = advisory_service.rename_system(old, new)
+                self.audit("asset.inventory.rename", old[:80], new[:80])
+                return self.reply(200, data)
             if path == "/api/assets/inventory/delete":
                 self.audit("asset.inventory.delete", str(body.get("host", ""))[:80])
                 return self.reply(200, assets.delete_import(str(body.get("host", ""))))
