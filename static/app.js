@@ -238,6 +238,7 @@ function fillSettings() {
   for (const [id,key] of Object.entries(mapping)) $(id).value = state.settings[key] ?? '';
   $('setting-api-key').value = '';
   $('clear-api-key').checked = false;
+  $('setting-tls-insecure').checked = state.settings.tls_verify === false;
   $('setting-llm-enabled').checked = Boolean(state.settings.llm_enabled);
   $('setting-api-format').value = state.settings.api_format || 'openwebui';
   updateApiFormat();
@@ -247,6 +248,7 @@ function fillSettings() {
 
 function settingsPayload() {
   return {api_format:$('setting-api-format').value, base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
+    tls_verify:!$('setting-tls-insecure').checked,
     model:$('setting-model').value.trim(), llm_enabled:$('setting-llm-enabled').checked, timeout:Number($('setting-timeout').value),
     max_tokens:Number($('setting-max-tokens').value), target_name:$('setting-target-name').value.trim(),
     source_path:$('setting-source-path').value.trim(), site_url:$('setting-site-url').value.trim(), approved_hosts:$('setting-approved-hosts').value.trim(),
@@ -271,8 +273,16 @@ async function saveSettings() {
 async function fetchModels() {
   $('fetch-models').disabled = true;
   $('model-status').textContent = 'LLM 서버 연결을 확인하고 모델을 불러오는 중입니다…';
+  $('model-status').title = '';
   try {
-    const result = await api('/api/models', {api_format:$('setting-api-format').value, base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked});
+    const result = await api('/api/models', {api_format:$('setting-api-format').value, base_url:$('setting-base-url').value.trim(), api_key:$('setting-api-key').value.trim(), clear_api_key:$('clear-api-key').checked,
+      tls_verify:!$('setting-tls-insecure').checked, model:$('setting-model').value.trim()});
+    if (result.manual) {
+      $('model-list').innerHTML = '';
+      $('model-status').textContent = '연결 성공 · 대화 API가 응답했습니다. 모델 목록은 불러올 수 없으니 입력한 모델 ID로 설정을 저장하세요.';
+      $('model-status').title = '모델 목록 조회 실패: ' + result.list_error;
+      return;
+    }
     $('model-list').innerHTML = result.models.map((m) => `<option value="${escapeHTML(m.id)}">${escapeHTML(m.name)}</option>`).join('');
     if (!$('setting-model').value && result.models.length) $('setting-model').value = result.models[0].id;
     $('model-status').textContent = result.models.length ? `연결 성공 · ${result.models.length}개 모델. 원하는 모델을 선택한 뒤 설정을 저장하세요.` : '연결됐지만 사용 가능한 모델이 없습니다. 모델 설정을 확인하거나 모델 ID를 직접 입력하세요.';

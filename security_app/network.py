@@ -172,10 +172,21 @@ class AuthenticatedSession:
         return verify
 
 
-def fetch(url, *, headers=None, body=None, timeout=12, limit=2 * 1024 * 1024):
+def insecure_context():
+    """TLS without certificate or hostname checks: only for an LLM server the operator chose to trust."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def fetch(url, *, headers=None, body=None, timeout=12, limit=2 * 1024 * 1024, verify=True):
     url = validate_url(url)
     req = urllib.request.Request(url, data=body, headers=headers or {}, method="POST" if body is not None else "GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    handlers = [urllib.request.ProxyHandler({}), NoRedirect()]
+    if not verify:
+        handlers.append(urllib.request.HTTPSHandler(context=insecure_context()))
+    opener = urllib.request.build_opener(*handlers)
     try:
         response = opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -191,12 +202,12 @@ def fetch(url, *, headers=None, body=None, timeout=12, limit=2 * 1024 * 1024):
                 "text": data.decode("utf-8", errors="replace"), "truncated": truncated, "url": url}
 
 
-def json_request(url, api_key, payload=None, timeout=20):
+def json_request(url, api_key, payload=None, timeout=20, verify=True):
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
     result = fetch(url, headers=headers, body=json.dumps(payload).encode() if payload is not None else None,
-                   timeout=timeout, limit=4 * 1024 * 1024)
+                   timeout=timeout, limit=4 * 1024 * 1024, verify=verify)
     if result["status"] >= 300:
         detail = ""
         try:

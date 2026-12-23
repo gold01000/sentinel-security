@@ -22,17 +22,46 @@ def api_url(settings, path):
     return validate_url(base + path)
 
 
+def tls_verify(settings):
+    return settings.get("tls_verify", True) is not False
+
+
 def models(settings):
     try:
-        data = json_request(api_url(settings, "/api/models"), settings.get("api_key", ""))
+        data = json_request(api_url(settings, "/api/models"), settings.get("api_key", ""), verify=tls_verify(settings))
     except ValueError as e:
         if settings.get("api_format") != "openai" or isinstance(e, ConnectionFailed):
             raise
-        raise ValueError(f"{e} 모델 목록 API가 없는 서비스라면 모델 ID를 직접 입력하세요.") from e
+        raise ValueError(f"{e} 모델 목록 API가 없는 서비스일 수 있습니다.") from e
     items = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
     if not isinstance(items, list):
         raise ValueError("모델 목록 형식이 올바르지 않습니다. 모델 ID를 직접 입력하세요.")
     return [{"id": str(x["id"]), "name": str(x.get("name", x["id"]))} for x in items if isinstance(x, dict) and x.get("id")][:300]
+
+
+def check_connection(settings):
+    """Connection test: the model list, or — when the server has no usable model list — one short chat.
+
+    The fallback needs a model ID (chat requests name one); the operator then types the model by hand.
+    """
+    try:
+        return {"models": models(settings)}
+    except ConnectionFailed:
+        raise  # the chat request would go to the same host and fail the same way
+    except ValueError as e:
+        if not settings.get("model"):
+            raise ValueError(f"{e} 모델 ID를 입력한 뒤 다시 연결 확인하면 대화 API로 확인합니다.") from e
+        list_error = str(e)
+    payload = {"model": settings["model"], "stream": False, "max_tokens": 32,
+               "messages": [{"role": "user", "content": "안녕"}]}
+    try:
+        data = json_request(api_url(settings, "/api/chat/completions"), settings.get("api_key", ""), payload,
+                            timeout=min(settings.get("timeout", 60), 60), verify=tls_verify(settings))
+    except ValueError as e:
+        raise ValueError(f"모델 목록 조회 실패: {list_error} / 대화 API 확인도 실패: {e}") from e
+    if not isinstance(data, dict) or not data.get("choices"):
+        raise ValueError("대화 API 응답에 choices가 없습니다. API 형식과 모델 ID를 확인하세요.")
+    return {"models": [], "manual": True, "list_error": list_error[:300]}
 
 
 def skill_context(checks):
@@ -64,7 +93,7 @@ def send(settings, messages, max_tokens, temperature=0, trace=None):
                "messages": messages}
     try:
         data = json_request(api_url(settings, "/api/chat/completions"), settings.get("api_key", ""), payload,
-                            timeout=settings["timeout"])
+                            timeout=settings["timeout"], verify=tls_verify(settings))
         if not isinstance(data, dict) or not data.get("choices"):
             raise ValueError("LLM 응답에 choices가 없습니다. API 형식과 비스트리밍 응답 설정을 확인하세요.")
         content = data["choices"][0].get("message", {}).get("content")

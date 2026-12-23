@@ -61,6 +61,10 @@ def merge_settings(body, current):
         result["api_key"] = key
     if body.get("clear_api_key") is True:
         result["api_key"] = ""
+    if "tls_verify" in body:
+        if not isinstance(body["tls_verify"], bool):
+            raise ValueError("인증서 검증 값이 올바르지 않습니다.")
+        result["tls_verify"] = body["tls_verify"]
     if "llm_enabled" in body:
         if not isinstance(body["llm_enabled"], bool):
             raise ValueError("LLM 활성화 값이 올바르지 않습니다.")
@@ -332,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
                 draft = dict(body)
                 draft["llm_enabled"] = False
                 settings = merge_settings(draft, current)
-                return self.reply(200, {"models": llm.models(settings)})
+                return self.reply(200, llm.check_connection(settings))
             if path == "/api/discovery":
                 return self.reply(200, discover(body, load_settings()))
             if path == "/api/uploads":

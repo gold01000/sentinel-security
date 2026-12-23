@@ -15,6 +15,8 @@ DATA = pathlib.Path(os.environ.get("SECURITY_DATA_DIR", ROOT / ".security-data")
 DEFAULT_SETTINGS = {"base_url": "http://localhost:3000", "api_key": "", "model": "",
                     # openwebui: <base>/api/chat/completions · openai: <base>/chat/completions (OpenAI 호환 API)
                     "api_format": "openwebui",
+                    # False: LLM 서버 HTTPS 인증서를 검증하지 않음(사설 인증서용, 중간자 공격에 취약)
+                    "tls_verify": True,
                     "llm_enabled": False, "timeout": 120, "max_tokens": 2048,
                     "source_path": "", "site_url": "", "target_name": "내 프로젝트", "approved_hosts": "",
                     # 업로드한 소스 보관 기간(일). 0: 점검이 끝나면 바로 삭제, -1: 자동 삭제 안 함

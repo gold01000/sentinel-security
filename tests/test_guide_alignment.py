@@ -121,7 +121,7 @@ class LogTests(unittest.TestCase):
                   "review": {"coverage": {"total": 3, "reviewed": 1, "unreviewed": 2}}}
         sent = {}
 
-        def fake(url, key, payload, timeout):
+        def fake(url, key, payload, timeout, verify=True):
             sent.update(payload)
             return {"choices": [{"message": {"content": "보고"}}]}
         with mock.patch.object(llm, "json_request", fake):

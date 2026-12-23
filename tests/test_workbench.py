@@ -7,7 +7,9 @@ import json
 import os
 import pathlib
 import re
+import ssl
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -67,6 +69,8 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/models":
             return self.send(200, {"data": [{"id": "fixture-local", "name": "Fixture model"}]})
+        if self.path == "/compat/v1/models":  # gateway without a model list
+            return self.send(404, {"error": {"message": "Not Found"}})
         if self.path == "/redirect":
             return self.send(302, "", {"Location": "http://external.invalid/"})
         if self.path == "/privacy-main":
@@ -600,6 +604,44 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(llm.complete(settings, "s", "u"), "호환 응답")
         with self.assertRaisesRegex(ValueError, "HTTP 401 \\(Invalid API key\\)"):
             llm.complete({**settings, "api_key": "wrong"}, "s", "u")
+
+    def test_connection_check_falls_back_to_chat(self):
+        compat = {**DEFAULT_SETTINGS, "api_format": "openai", "base_url": self.site + "/compat/v1", "api_key": "compat-key"}
+        self.assertEqual(llm.check_connection({**compat, "api_format": "openwebui", "base_url": self.site})["models"][0]["id"], "fixture-local")
+        with self.assertRaisesRegex(ValueError, "모델 ID를 입력한 뒤 다시 연결 확인"):
+            llm.check_connection(compat)  # no /models and no model ID to chat with
+        result = llm.check_connection({**compat, "model": "LLM42-Gemma4"})
+        self.assertEqual((result["models"], result["manual"]), ([], True))
+        self.assertIn("404", result["list_error"])
+        self.assertEqual(Fixture.posted[-1]["model"], "LLM42-Gemma4")
+        with self.assertRaisesRegex(ValueError, "대화 API 확인도 실패: .*401"):
+            llm.check_connection({**compat, "model": "m", "api_key": "wrong"})
+        with self.assertRaisesRegex(ValueError, "접속을 거부"):  # no chat retry when the host is unreachable
+            llm.check_connection({**compat, "model": "m", "base_url": "http://127.0.0.1:9/v1"})
+        code, body = self.request("POST", "/api/models", {"api_format": "openai", "base_url": self.site + "/compat/v1",
+                                                         "api_key": "compat-key", "model": "LLM42-Gemma4"})
+        self.assertEqual((code, body.get("manual")), (200, True))
+
+    def test_tls_verify_setting(self):
+        self.assertIs(DEFAULT_SETTINGS["tls_verify"], True)
+        self.assertIs(merge_settings({"tls_verify": False}, DEFAULT_SETTINGS)["tls_verify"], False)
+        with self.assertRaises(ValueError):
+            merge_settings({"tls_verify": "no"}, DEFAULT_SETTINGS)
+        work = pathlib.Path(tempfile.mkdtemp(dir=TEST_ROOT.name))
+        made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                               "-keyout", str(work / "k.pem"), "-out", str(work / "c.pem")], capture_output=True)
+        if made.returncode:
+            self.skipTest("openssl unavailable")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(work / "c.pem", work / "k.pem")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        settings = {**DEFAULT_SETTINGS, "base_url": f"https://127.0.0.1:{server.server_port}", "model": "fixture-local"}
+        with self.assertRaisesRegex(ValueError, "인증서를 검증하지 못했습니다"):
+            llm.models(settings)
+        self.assertEqual(llm.models({**settings, "tls_verify": False})[0]["id"], "fixture-local")
 
     def test_chat_about_report(self):
         settings = {**DEFAULT_SETTINGS, "base_url": self.site, "model": "fixture-local", "llm_enabled": True}
