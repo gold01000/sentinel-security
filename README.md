@@ -326,9 +326,9 @@ Sentinel은 다른 서버에 접속하지 않습니다. 점검할 서버에서 �
 
 ```bash
 # Ubuntu·Debian
-{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: dpkg"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n'; } > packages-$(hostname).txt
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: dpkg"; echo "# machine-id: $(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null)"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Abbrev}\n'; } > packages-$(hostname).txt
 # RHEL·Rocky·CentOS·Amazon Linux
-{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: rpm"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tii\n'; } > packages-$(hostname).txt
+{ echo "# host: $(hostname)"; echo "# kernel: $(uname -r)"; echo "# os: $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "# manager: rpm"; echo "# machine-id: $(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null)"; echo "# gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\tii\n'; } > packages-$(hostname).txt
 ```
 
 - `dpkg -l`, `rpm -qa` 기본 출력도 읽습니다(이 경우 커널은 판정하지 않음). 최대 100 MB, 서버 500대.
@@ -338,7 +338,12 @@ Sentinel은 다른 서버에 접속하지 않습니다. 점검할 서버에서 �
   (`.security-data/packages/`, 서버당 최대 200,000개). 서버를 삭제하면 그 목록도 지웁니다.
 - 서버 이름은 입력값, 없으면 파일의 `# host:` 값을 씁니다. 가져온 뒤 **이름 변경**으로 바꿀 수 있습니다(점검자 이상).
   자산·전체 패키지 목록·권고문 판정 결과·조치 상태와 메모를 새 이름으로 옮기고, 이후 이름 없이 올린 같은 호스트의 목록은
-  바꾼 이름의 서버로 들어갑니다(감사 로그 `asset.inventory.rename`). 같은 이름으로 다시 올리면 그 서버 목록을 교체하며
+  바꾼 이름의 서버로 들어갑니다(감사 로그 `asset.inventory.rename`).
+- 수집 명령은 서버 고유 ID(`# machine-id:`, Linux `/etc/machine-id`, Windows `MachineGuid`)를 함께 기록합니다.
+  같은 machine-id의 목록은 hostname이 바뀌었거나 서버 이름을 바꿨어도 같은 서버로 교체합니다.
+- 같은 이름의 서버가 이미 있는데 machine-id가 다르거나 확인할 수 없으면(이전 형식 파일) 바로 교체하지 않고
+  기존·이번 파일의 OS·관리자·커널·machine-id를 보여 주며 **교체** 또는 **다른 이름으로 가져오기**를 묻습니다.
+  이미 다른 이름으로 가져온 서버의 파일에 새 이름을 입력한 경우에도 기존 서버로 교체할지 따로 가져올지 묻습니다. 같은 이름으로 다시 올리면 그 서버 목록을 교체하며
   자산 ID가 유지되어 조치 상태가 이어집니다. [이 서버·Docker 수집]은 가져온 서버를 건드리지 않습니다.
 - 조치 계획에는 서버 이름을 붙이고 RHEL 계열이면 `dnf`와 Red Hat CVE 페이지를 안내합니다.
 - 목록은 만든 시점 기준입니다. 업데이트 후에는 목록을 다시 받아 올리세요.

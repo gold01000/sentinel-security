@@ -411,7 +411,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(201, assets.import_csv(body.get("csv")))
             if path == "/api/assets/inventory":
                 host = str(body.get("host", ""))[:80]
-                data = assets.import_inventory(body.get("text"), host, str(body.get("name", "")))
+                try:
+                    data = assets.import_inventory(body.get("text"), host, str(body.get("name", "")),
+                                                   str(body.get("on_conflict", "")))
+                except assets.ImportConflict as e:  # the user chooses: replace, import separately or rename
+                    return self.reply(409, {"error": str(e), "conflict": e.detail})
                 latest = max(data.get("imports") or [{}], key=lambda x: x.get("imported_at", ""))
                 self.audit("asset.inventory", str(latest.get("host", host))[:80],
                            str(body.get("name", ""))[:120])

@@ -56,9 +56,34 @@ function renderAssets() {
   const perHost = {};  // counted from assets: imports record built-in matches only, products added later count too
   for (const a of list) if (a.source === 'import' && a.detail && a.detail.host) perHost[a.detail.host] = (perHost[a.detail.host] || 0) + 1;
   $('asset-imports').innerHTML = (data.imports || []).length ? '<h3 class="adv-imports-title">가져온 서버</h3>' + data.imports.map((x) =>
-    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && (x.manager === 'windows' ? 'Windows 항목 ' : x.manager + ' 패키지 ') + x.packages + '개', '대상 제품 ' + (perHost[x.host] || 0) + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small>${x.file_host && x.file_host !== x.host ? `<small>파일의 호스트 이름: ${escapeHTML(x.file_host)}</small>` : ''}</div><div class="product-buttons"><button class="text-button" data-min-role="operator" data-import-rename="${escapeHTML(x.host)}">이름 변경</button><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div></div>`).join('') : '';
+    `<div class="adv-import"><div><strong>${escapeHTML(x.host)}</strong><small>${escapeHTML([x.os, x.manager && (x.manager === 'windows' ? 'Windows 항목 ' : x.manager + ' 패키지 ') + x.packages + '개', '대상 제품 ' + (perHost[x.host] || 0) + '개', new Date(x.imported_at).toLocaleString('ko-KR')].filter(Boolean).join(' · '))}</small>${x.file_host && x.file_host !== x.host || x.machine_id ? `<small>${escapeHTML([x.file_host && x.file_host !== x.host ? `파일의 호스트 이름: ${x.file_host}` : '', x.machine_id ? `machine-id ${x.machine_id.slice(0, 8)}…` : ''].filter(Boolean).join(' · '))}</small>` : ''}</div><div class="product-buttons"><button class="text-button" data-min-role="operator" data-import-rename="${escapeHTML(x.host)}">이름 변경</button><button class="icon-button adv-x" data-min-role="operator" data-import-delete="${escapeHTML(x.host)}" aria-label="가져온 서버 삭제" title="이 서버의 가져온 자산 삭제">×</button></div></div>`).join('') : '';
   $('asset-table').innerHTML = list.length ? `<table class="result-table adv-table adv-assets"><thead><tr><th>제품 · 위치</th><th>버전</th><th></th></tr></thead><tbody>` + list.map((a) =>
     `<tr><td class="adv-wrap"><strong>${escapeHTML(adv.products[a.key] || a.key)}</strong>${a.name && a.name !== (adv.products[a.key] || a.key) ? ` · ${escapeHTML(a.name)}` : ''}<small>${escapeHTML(a.location)}</small></td><td class="adv-wrap">${escapeHTML(a.version)}${a.distro ? '<small>배포판 패키지</small>' : ''}</td><td>${a.source === 'manual' ? `<button class="icon-button adv-x" data-min-role="operator" data-asset-delete="${escapeHTML(a.id)}" aria-label="자산 삭제" title="삭제">×</button>` : ''}</td></tr>`).join('') + '</tbody></table>' : '<p class="folder-empty">자산이 없습니다. 수집하거나 직접 등록하세요.</p>';
+}
+
+// The server refuses to replace or duplicate another server silently (409): ask, then retry with the choice.
+function describeImport(x) {
+  return [x.os, x.manager, x.kernel && `커널 ${x.kernel}`, x.machine_id ? `machine-id ${x.machine_id}…` : 'machine-id 없음',
+    x.imported_at && `가져온 시각 ${new Date(x.imported_at).toLocaleString('ko-KR')}`].filter(Boolean).join(' · ');
+}
+async function importInventory(body) {
+  for (;;) {
+    try { return await api('/api/assets/inventory', body); } catch (err) {
+      const c = err.status === 409 && err.data && err.data.conflict;
+      if (!c) throw err;
+      const lines = `기존: ${describeImport(c.existing)}\n이번 파일: ${describeImport(c.incoming)}`;
+      if (c.kind === 'same_machine') {
+        const merge = confirm(`${err.message}\n\n${lines}\n\n[확인] '${c.host}' 서버의 목록으로 교체\n[취소] '${c.target}'(으)로 따로 가져오기`);
+        body = {...body, on_conflict: merge ? 'existing' : 'separate'};
+        continue;
+      }
+      const note = c.different ? '서로 다른 서버입니다. 교체하면 기존 서버의 자산과 조치 상태가 이 서버로 넘어갑니다.' : '같은 서버를 업데이트한 것이면 교체하세요.';
+      if (confirm(`${err.message}\n${note}\n\n${lines}\n\n[확인] 같은 서버로 보고 교체\n[취소] 다른 이름으로 가져오기`)) { body = {...body, on_conflict: 'replace'}; continue; }
+      const name = prompt('이 파일을 가져올 서버 이름을 입력하세요.', `${c.host}-2`);
+      if (name === null || !name.trim()) return null;
+      body = {...body, host: name.trim(), on_conflict: ''};
+    }
+  }
 }
 
 async function selectAdvisory(id) {
@@ -214,11 +239,16 @@ document.addEventListener('DOMContentLoaded', () => {
     if (f.size > 100 * 1024 * 1024) return toast('패키지 목록 파일은 최대 100 MB입니다.', true);
     $('inv-status').textContent = `${f.name} 읽는 중…`;
     try {
-      adv.assets = await api('/api/assets/inventory', {name: f.name, host: $('inv-host').value.trim(), text: await readInventory(f)});
+      adv.assets = await importInventory({name: f.name, host: $('inv-host').value.trim(), text: await readInventory(f)});
+      if (!adv.assets) { $('inv-status').textContent = 'TXT, 최대 100 MB'; return toast('가져오기를 취소했습니다.'); }
       const last = (adv.assets.imports || []).reduce((a, b) => (!a || b.imported_at > a.imported_at ? b : a), null);
       $('inv-status').textContent = last ? `${last.host}: ${last.manager === 'windows' ? '항목' : '패키지'} ${last.packages}개 중 대상 제품 ${last.matched}개 등록` + (last.ignored ? ` · 인식하지 못한 줄 ${last.ignored}개` : '')
         + ((last.unverified || []).length ? ` · OpenSSL 버전을 확인할 수 없는 DLL ${last.unverified.length}개(제조사 버전만 기록됨, 판정 제외): ${last.unverified.join(', ')}` : '') : '';
-      $('inv-host').value = ''; renderAssets(); toast('패키지 목록을 가져왔습니다. 권고문에서 [등록 자산으로만 판정]을 누르세요.');
+      const done = adv.assets.last_import || {};
+      $('inv-host').value = ''; renderAssets();
+      toast((done.replaced ? `'${done.host}' 서버의 기존 목록을 교체했습니다` + (done.same_machine ? '(같은 machine-id).' : '.') : '패키지 목록을 가져왔습니다.')
+        + (done.machine_id ? '' : ' 이 파일에는 machine-id가 없습니다. 화면의 새 수집 명령을 쓰면 같은 이름의 다른 서버를 구분합니다.')
+        + ' 권고문에서 [등록 자산으로만 판정]을 누르세요.');
     } catch (err) { $('inv-status').textContent = 'TXT, 최대 100 MB'; throw err; }
   }));
   $('asset-import').addEventListener('click', () => advRun(async () => { adv.assets = await api('/api/assets/import', {csv: $('asset-csv').value}); $('asset-csv').value = ''; renderAssets(); toast('CSV 자산을 가져왔습니다.'); }));

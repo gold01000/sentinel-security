@@ -401,7 +401,25 @@ def import_csv(text):
 ARCH_RE = r"(?:x86_64|noarch|i[3-6]86|aarch64|ppc64le|s390x|armv7hl|src)"
 RPM_QA_RE = re.compile(rf"^([\w.+-]+?)-([^-\s]+)-([^-\s]+)\.{ARCH_RE}$")
 DPKG_L_RE = re.compile(r"^([a-zA-Z]{2,3})\s+(\S+)\s+(\S+)\s+\S+(?:\s|$)")
-HEADER_RE = re.compile(r"^#\s*(host|hostname|kernel|os|manager|gpu)\s*[:=]\s*(.*?)\s*$", re.I)
+HEADER_RE = re.compile(r"^#\s*(host|hostname|kernel|os|manager|gpu|machine[-_]?id)\s*[:=]\s*(.*?)\s*$", re.I)
+
+
+def header_field(name):
+    name = name.lower()
+    return "host" if name == "hostname" else "machine_id" if name.startswith("machine") else name
+
+
+def machine_id(value):
+    """/etc/machine-id (32 hex) or the Windows MachineGuid ({8-4-4-4-12}), normalized to lower-case hex."""
+    text = re.sub(r"[^0-9a-f]", "", str(value or "").lower())
+    return text if 16 <= len(text) <= 64 else ""
+
+
+class ImportConflict(ValueError):
+    """The upload would replace or duplicate another server: the user decides (``on_conflict``)."""
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.detail = detail
 
 
 def parse_inventory(text):
@@ -412,14 +430,15 @@ def parse_inventory(text):
     Optional ``# host:``, ``# kernel:``, ``# os:`` and ``# manager:`` comment lines add context.
     Returns a dict with header values, ``packages`` [(name, version, manager)] and counts.
     """
-    info = {"host": "", "kernel": "", "os": "", "manager": "", "packages": [], "gpus": [], "ignored": 0, "not_installed": 0}
+    info = {"host": "", "kernel": "", "os": "", "manager": "", "machine_id": "", "packages": [], "gpus": [],
+            "ignored": 0, "not_installed": 0}
     for raw in text.splitlines():
         line = raw.strip().lstrip("\ufeff")
         if not line:
             continue
         m = HEADER_RE.match(line)
         if m:
-            field = "host" if m.group(1).lower() == "hostname" else m.group(1).lower()
+            field = header_field(m.group(1))
             if field == "gpu":  # "# gpu: NVIDIA GB10, 580.173.02" (nvidia-smi name,driver_version)
                 name, _, version = m.group(2).rpartition(",")
                 if re.match(r"\d+\.\d+", version.strip()):
@@ -544,7 +563,7 @@ def windows_program(path):
 
 def parse_windows(text):
     """Parse the Windows PowerShell inventory. Returns the same header fields as ``parse_inventory``."""
-    info = {"host": "", "kernel": "", "os": "", "manager": "windows", "apps": [], "dlls": [], "ssh": [], "gpus": [], "netfx": [], "winos": [], "iis": [],
+    info = {"host": "", "kernel": "", "os": "", "manager": "windows", "machine_id": "", "apps": [], "dlls": [], "ssh": [], "gpus": [], "netfx": [], "winos": [], "iis": [],
             "ignored": 0, "not_installed": 0, "unverified": []}
     for raw in text.splitlines():
         line = raw.strip().lstrip("\ufeff")
@@ -552,7 +571,7 @@ def parse_windows(text):
             continue
         m = HEADER_RE.match(line)
         if m:
-            field = "host" if m.group(1).lower() == "hostname" else m.group(1).lower()
+            field = header_field(m.group(1))
             if field not in ("manager", "gpu"):
                 info[field] = m.group(2)[:200]
             continue
@@ -674,7 +693,7 @@ def clean_host(value):
     return host
 
 
-def import_inventory(text, host="", file_name=""):
+def import_inventory(text, host="", file_name="", on_conflict=""):
     """Replace the imported assets of one server with those found in its package list."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("패키지 목록 파일 내용이 없습니다.")
@@ -683,8 +702,33 @@ def import_inventory(text, host="", file_name=""):
     windows = bool(WINDOWS_RE.search(text[:200000]))
     info = parse_windows(text) if windows else parse_inventory(text)
     file_host = clean_host(info["host"])
-    host = clean_host(host) or current_name(file_host)
     info["file_host"] = file_host
+    info["machine_id"] = mid = machine_id(info.get("machine_id"))
+    explicit = clean_host(host)
+    imports = load().get("imports", [])
+    same_machine = next((x for x in imports if mid and x.get("machine_id") == mid), None)
+    # Identity: the machine-id first (survives hostname changes and renames), then the hostname.
+    host = explicit or (same_machine["host"] if same_machine else current_name(file_host))
+    if explicit and same_machine and same_machine["host"] != explicit:
+        if on_conflict == "existing":
+            host = same_machine["host"]
+        elif on_conflict != "separate":
+            raise ImportConflict(
+                f"이 파일의 서버는 이미 '{same_machine['host']}'(으)로 가져왔습니다(같은 machine-id).",
+                {"kind": "same_machine", "host": same_machine["host"], "target": explicit,
+                 "existing": import_brief(same_machine), "incoming": incoming_brief(info)})
+    existing = next((x for x in imports if x["host"] == host), None)
+    same = bool(existing and mid and existing.get("machine_id") == mid)
+    if existing and not same and on_conflict not in ("replace", "existing"):
+        known = bool(mid and existing.get("machine_id"))
+        raise ImportConflict(
+            f"'{host}' 서버가 이미 있습니다. " + ("machine-id가 달라 다른 서버입니다." if known else
+                                                "machine-id가 없어 같은 서버인지 확인할 수 없습니다."),
+            {"kind": "same_name", "host": host, "different": known,
+             "existing": import_brief(existing), "incoming": incoming_brief(info)})
+    info["replaced"], info["same_machine"] = bool(existing), same
+    if existing and not mid:
+        info["machine_id"] = existing.get("machine_id", "")  # an older-format list of a known server
     if not host:
         raise ValueError("서버 이름을 입력하세요. 파일에 '# host:' 줄이 있으면 자동으로 사용합니다.")
     if not info["packages"] and not info["kernel"]:
@@ -736,7 +780,8 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
     for a in found:
         a["collected_at"] = stamp
         a["id"] = import_asset_id(host, a)
-    summary = {"host": host, "file_host": info.get("file_host", ""), "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
+    summary = {"host": host, "file_host": info.get("file_host", ""), "machine_id": info.get("machine_id", ""),
+               "file": clean_host(file_name)[:120], "imported_at": stamp, "os": info["os"][:120],
                "kernel": kernel[:80], "manager": manager or "", "packages": len(info["packages"]),
                "matched": len(found), "ignored": info["ignored"], "not_installed": info["not_installed"],
                "unverified": info.get("unverified", [])}
@@ -750,7 +795,22 @@ def save_import(host, info, found, manager, kernel, file_name, stamp=None, windo
         data["imports"] = sorted(imports + [summary], key=lambda x: x["host"].lower())
         save(data)
         save_packages(host, "windows" if windows else manager, list(listing))
-    return apply_custom({host})
+    data = apply_custom({host})
+    data["last_import"] = {"host": host, "replaced": bool(info.get("replaced")), "same_machine": bool(info.get("same_machine")),
+                           "machine_id": bool(info.get("machine_id"))}
+    return data
+
+
+def import_brief(x):
+    return {"os": x.get("os", ""), "manager": x.get("manager", ""), "kernel": x.get("kernel", ""),
+            "machine_id": (x.get("machine_id") or "")[:8], "file_host": x.get("file_host", ""),
+            "imported_at": x.get("imported_at", ""), "packages": x.get("packages", 0)}
+
+
+def incoming_brief(info):
+    return {"os": info.get("os", "")[:120], "manager": info.get("manager", ""), "kernel": info.get("kernel", "")[:80],
+            "machine_id": (info.get("machine_id") or "")[:8], "file_host": info.get("file_host", ""),
+            "packages": len(info.get("packages", []))}
 
 
 def current_name(file_host):

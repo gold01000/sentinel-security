@@ -485,7 +485,7 @@ class InventoryTests(unittest.TestCase):
         summary = next(x for x in data["imports"] if x["host"] == "web01")
         self.assertEqual((summary["packages"], summary["matched"]), (4, 3))
         # Upload again: replaced, not duplicated, and ids are stable for action statuses.
-        data = assets.import_inventory(DPKG_LIST.replace("1.18", "1.19"), "web01")
+        data = assets.import_inventory(DPKG_LIST.replace("1.18", "1.19"), "web01", on_conflict="replace")
         mine = [a for a in data["assets"] if (a.get("detail") or {}).get("host") == "web01"]
         self.assertEqual({a["id"] for a in mine}, ids)
         self.assertEqual(next(a for a in mine if a["key"] == "openssl")["version"], "3.0.2-0ubuntu1.19")
@@ -499,7 +499,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(assets.windows_version("1.1.1.23", openssl=True), "1.1.1w")
         self.assertEqual(assets.windows_version("3.0.13.0", openssl=True), "3.0.13")
         self.assertEqual(assets.windows_version("16.2-1"), "16.2")
-        data = assets.import_inventory(WINDOWS, "", "packages-WIN-APP01.txt")
+        data = assets.import_inventory(WINDOWS, "", "packages-WIN-APP01.txt", on_conflict="replace")
         mine = {(a["key"], a["version"]): a for a in data["assets"] if (a.get("detail") or {}).get("host") == "WIN-APP01"}
         self.assertEqual(set(mine), {("git", "2.44.0"), ("python", "3.12.1"), ("postgresql", "16.2"), ("tomcat", "9.0.85"),
                                      ("openssl", "3.5.2"), ("openssl", "1.0.2z"), ("openssl", "1.1.1t"),
@@ -517,7 +517,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(summary["unverified"], ["AhnLab (libssl-1_1-x64.dll 3.1.102 / 3.1.102.7)"])
         self.assertIn("Windows Server 2022", summary["os"])
         ids = {a["id"] for a in mine.values()}
-        again = assets.import_inventory(WINDOWS, "WIN-APP01")
+        again = assets.import_inventory(WINDOWS, "WIN-APP01", on_conflict="replace")
         self.assertEqual({a["id"] for a in again["assets"] if (a.get("detail") or {}).get("host") == "WIN-APP01"}, ids)
 
         r = adv.parse_advisory(OPENSSL, "openssl.pdf")
@@ -546,7 +546,7 @@ class InventoryTests(unittest.TestCase):
                 svc.set_status(record["id"], {"key": item["key"], "status": "exception", "note": "미운영"})
         self.assertEqual(svc.posture()["cells"][record["id"]]["WIN-POS"]["state"], "done")
         with mock.patch.object(assets, "now", return_value="9999-01-01T00:00:00+00:00"):
-            assets.import_inventory(WINDOWS, "WIN-POS")  # list re-imported after the assessment
+            assets.import_inventory(WINDOWS, "WIN-POS", on_conflict="replace")  # list re-imported after the assessment
         self.assertEqual(svc.posture()["cells"][record["id"]]["WIN-POS"]["state"], "stale")
         self.assertEqual(svc.cell_state([], "2026-01-01", "2025-01-01")["state"], "none")
         svc.delete(record["id"])
@@ -832,7 +832,7 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(mine["mon01 · 패키지 zabbix-agent2"]["id"].startswith("import-"))
         ids = {a["id"] for a in mine.values()}
         # Re-importing keeps the ids (action statuses survive) and other products' assets are untouched.
-        data = assets.import_inventory(ZABBIX_HOSTS, "", "packages-mon01.txt")
+        data = assets.import_inventory(ZABBIX_HOSTS, "", "packages-mon01.txt", on_conflict="replace")
         self.assertEqual({a["id"] for a in data["assets"] if a["key"] == product["key"] and a["source"] == "import"}, ids)
         # A new advisory is keyed at extraction; judged as a catalog product (no "[이름 일치" tag).
         record2 = svc.create({"name": "zabbix2.txt", "text": ZABBIX.replace("91001", "91002")})
@@ -899,9 +899,69 @@ class RenameTests(unittest.TestCase):
         record = svc.assess(record["id"], collect=False)
         self.assertIn(adv.result_key(moved), {adv.result_key(r) for r in record["assessment"]["results"]})
         # A later upload named only by its '# host:' line lands on the renamed server, not a new one.
-        data = assets.import_inventory("# host: db-host-7f3a\n" + RPM_QA, "")
+        data = assets.import_inventory("# host: db-host-7f3a\n" + RPM_QA, "", on_conflict="replace")
         self.assertEqual([x["host"] for x in data["imports"] if "db-host" in x["host"] or "인사DB" in x["host"]], ["인사DB 서버"])
         posture_hosts = {s["host"] for s in svc.posture()["systems"]}
         self.assertIn("인사DB 서버", posture_hosts)
         svc.delete(record["id"])
         assets.delete_import("인사DB 서버")
+
+
+class MachineIdTests(unittest.TestCase):
+    """Servers are told apart by machine-id; an upload that would replace another server asks first."""
+    MID_A, MID_B = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+
+    @classmethod
+    def setUpClass(cls):
+        prepare()
+
+    def tearDown(self):
+        for x in assets.load().get("imports", []):
+            if x["host"] in ("ubuntu", "ubuntu-2", "인사DB", "web-a"):
+                assets.delete_import(x["host"])
+
+    def listing(self, host, mid=None, os_name="Ubuntu 24.04.1 LTS"):
+        head = f"# host: {host}\n# os: {os_name}\n# manager: dpkg\n" + (f"# machine-id: {mid}\n" if mid else "")
+        return head + "openssl\t3.0.13-0ubuntu3.4\tii\n"
+
+    def test_parse(self):
+        self.assertEqual(assets.parse_inventory(self.listing("ubuntu", self.MID_A))["machine_id"], self.MID_A)
+        info = assets.parse_windows("# host: WIN1\n# manager: windows\n# machine-id: {A1B2C3D4-0000-1111-2222-333344445555}\n")
+        self.assertEqual(assets.machine_id(info["machine_id"]), "a1b2c3d4000011112222333344445555")
+        self.assertEqual(assets.machine_id("not-an-id"), "")
+
+    def test_identity_and_conflicts(self):
+        data = assets.import_inventory(self.listing("ubuntu", self.MID_A), "")
+        self.assertEqual(data["last_import"], {"host": "ubuntu", "replaced": False, "same_machine": False, "machine_id": True})
+        # A different server with the same hostname: never replaced silently.
+        with self.assertRaises(assets.ImportConflict) as caught:
+            assets.import_inventory(self.listing("ubuntu", self.MID_B, "Rocky Linux 9.4"), "")
+        detail = caught.exception.detail
+        self.assertEqual((detail["kind"], detail["host"], detail["different"]), ("same_name", "ubuntu", True))
+        self.assertEqual((detail["existing"]["os"], detail["incoming"]["os"]), ("Ubuntu 24.04.1 LTS", "Rocky Linux 9.4"))
+        data = assets.import_inventory(self.listing("ubuntu", self.MID_B), "ubuntu-2")  # imported under another name
+        self.assertEqual({x["host"] for x in data["imports"]} & {"ubuntu", "ubuntu-2"}, {"ubuntu", "ubuntu-2"})
+        # The same machine again: replaced without asking, even after its hostname changed.
+        data = assets.import_inventory(self.listing("web-a", self.MID_A), "")
+        self.assertEqual(data["last_import"]["host"], "ubuntu")
+        self.assertTrue(data["last_import"]["replaced"] and data["last_import"]["same_machine"])
+        self.assertNotIn("web-a", {x["host"] for x in data["imports"]})
+        # A name typed for a machine already imported under another name: the user decides.
+        with self.assertRaises(assets.ImportConflict) as caught:
+            assets.import_inventory(self.listing("ubuntu", self.MID_A), "인사DB")
+        self.assertEqual((caught.exception.detail["kind"], caught.exception.detail["host"]), ("same_machine", "ubuntu"))
+        data = assets.import_inventory(self.listing("ubuntu", self.MID_A), "인사DB", on_conflict="existing")
+        self.assertEqual(data["last_import"]["host"], "ubuntu")
+        data = assets.import_inventory(self.listing("ubuntu", self.MID_A), "인사DB", on_conflict="separate")
+        self.assertIn("인사DB", {x["host"] for x in data["imports"]})
+        # An older-format list (no machine-id) for a known name: cannot tell, so it asks; replacing keeps the id.
+        with self.assertRaises(assets.ImportConflict) as caught:
+            assets.import_inventory(self.listing("ubuntu"), "")
+        self.assertFalse(caught.exception.detail["different"])
+        data = assets.import_inventory(self.listing("ubuntu"), "", on_conflict="replace")
+        self.assertEqual(next(x for x in data["imports"] if x["host"] == "ubuntu")["machine_id"], self.MID_A)
+        # Renaming keeps the machine-id, so the next upload still finds the server.
+        svc.rename_system("ubuntu-2", "web-b")
+        data = assets.import_inventory(self.listing("ubuntu", self.MID_B), "")
+        self.assertEqual(data["last_import"]["host"], "web-b")
+        assets.delete_import("web-b")

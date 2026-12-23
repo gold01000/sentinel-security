@@ -157,6 +157,12 @@ class AuthHttpTests(unittest.TestCase):
         self.assertEqual(viewer.call("POST", "/api/assets/collect", {})[0], 403)
         self.assertEqual(viewer.call("POST", "/api/assets/inventory/rename", {"host": "a", "new_host": "b"})[0], 403)
         self.assertEqual(operator.call("POST", "/api/assets/inventory/rename", {"host": "없는서버", "new_host": "b"})[0], 400)
+        listing = "# host: dup-host\n# manager: dpkg\nopenssl\t3.0.13\tii\n"
+        self.assertEqual(operator.call("POST", "/api/assets/inventory", {"text": listing, "name": "a.txt"})[0], 201)
+        status, body, _, _ = operator.call("POST", "/api/assets/inventory", {"text": listing, "name": "b.txt"})
+        self.assertEqual((status, body["conflict"]["kind"]), (409, "same_name"))
+        self.assertEqual(operator.call("POST", "/api/assets/inventory", {"text": listing, "on_conflict": "replace"})[0], 201)
+        self.assertEqual(operator.call("POST", "/api/assets/inventory/delete", {"host": "dup-host"})[0], 200)
         self.assertEqual(viewer.call("GET", "/api/sources")[0], 403)
         self.assertEqual(operator.call("POST", "/api/settings", {})[0], 403)
         self.assertEqual(operator.call("GET", "/api/users")[0], 403)

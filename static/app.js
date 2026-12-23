@@ -122,7 +122,7 @@ async function api(path, body) {
   if (response.status === 401) { location.replace('/login'); throw new Error('로그인이 필요합니다.'); }
   let data;
   try { data = await response.json(); } catch { throw new Error('서버 응답을 읽지 못했습니다. 연결 상태를 확인하세요.'); }
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) { const err = new Error(data.error || `HTTP ${response.status}`); err.status = response.status; err.data = data; throw err; }
   return data;
 }
 
