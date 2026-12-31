@@ -61,7 +61,8 @@ def match(units, repo):
     found = {}
     for unit in units:
         text = unit.get("text", "")
-        sha1 = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+        # retire.js publishes file hashes as SHA-1: a lookup key, not a signature.
+        sha1 = hashlib.sha1(text.encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()  # nosemgrep
         if sha1 in hashes:
             lib, version = hashes[sha1]
             found.setdefault((unit["id"], lib, version), "hash")

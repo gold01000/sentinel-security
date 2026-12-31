@@ -6,10 +6,32 @@ used; documents with DTDs or entity declarations are refused.
 """
 import io
 import re
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosemgrep  # DTD and entity declarations are refused first (refuse_dtd)
 import zipfile
+from xml.parsers import expat  # nosemgrep  # used only to refuse DTDs before ElementTree parses
 
 HP = "{http://www.hancom.co.kr/hwpml/2011/paragraph}"
+DTD_ERROR = "HWPX 본문에 허용하지 않는 XML 선언(DTD)이 있습니다."
+
+
+def refuse_dtd(data):
+    """Refuse DOCTYPE and entity declarations in any encoding (UTF-16, EBCDIC...), as defusedxml does:
+    expat reports them after decoding, so a byte search alone cannot be bypassed by re-encoding."""
+    parser = expat.ParserCreate()
+
+    def refuse(*_):
+        raise ValueError(DTD_ERROR)
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    try:
+        parser.Parse(data, True)
+    except ValueError as e:  # ours, or an encoding expat cannot read ("multi-byte encodings are not supported")
+        if str(e) == DTD_ERROR:
+            raise
+        raise ValueError("HWPX 본문 XML을 읽지 못했습니다.") from e
+    except expat.ExpatError as e:
+        raise ValueError("HWPX 본문 XML을 읽지 못했습니다.") from e
 MAX_ENTRIES = 500
 MAX_XML = 30 * 1024 * 1024      # one section
 MAX_TOTAL = 80 * 1024 * 1024    # all sections together
@@ -54,7 +76,8 @@ def extract(raw):
             if len(data) > MAX_XML:  # the header's size may lie
                 raise ValueError("HWPX 본문이 너무 큽니다.")
             if re.search(rb"<!(?:DOCTYPE|ENTITY)", data[:4096] + data[-4096:]) or b"<!ENTITY" in data:
-                raise ValueError("HWPX 본문에 허용하지 않는 XML 선언(DTD)이 있습니다.")
+                raise ValueError(DTD_ERROR)
+            refuse_dtd(data)
             try:
                 root = ET.fromstring(data)
             except ET.ParseError as e:

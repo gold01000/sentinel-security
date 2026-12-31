@@ -112,6 +112,17 @@ class HwpxTests(unittest.TestCase):
     def test_rejects_bad_files(self):
         with self.assertRaises(ValueError):
             hwpx.extract(build(para("x"), extra=b'<!DOCTYPE x [<!ENTITY a "aaaa">]>'))
+        # Re-encoded documents hide '<!ENTITY' from a byte search; expat still sees the declaration.
+        for encoding in ("utf-16", "utf-16-be", "cp037"):
+            section = (f'<?xml version="1.0" encoding="{encoding.upper()}"?><!DOCTYPE hs:sec [<!ENTITY a "LEAK">]>'
+                       f'<hs:sec {NS}><hp:p><hp:run><hp:t>&a;</hp:t></hp:run></hp:p></hs:sec>').encode(encoding)
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as z:
+                z.writestr("mimetype", "application/hwp+zip")
+                z.writestr("Contents/section0.xml", section)
+            # UTF-16 is read and its DTD refused; encodings expat cannot read are refused as unreadable.
+            with self.assertRaisesRegex(ValueError, "DTD" if encoding == "utf-16" else "DTD|읽지 못했습니다", msg=encoding):
+                hwpx.extract(out.getvalue())
         self.assertFalse(hwpx.is_hwpx(b"PK\x03\x04not a zip"))
         with self.assertRaises(ValueError):
             svc.extract_text(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 100, "old.hwp")
