@@ -68,8 +68,12 @@ def download_tarball(name: str, version: str | None, dest: Path) -> Path | None:
         print(f"[warn] could not resolve tarball for {spec}: {err}", file=sys.stderr)
         return None
     url = out.strip().splitlines()[-1]
+    if not url.startswith("https://"):
+        print(f"[warn] refusing non-https tarball URL for {spec}: {url}", file=sys.stderr)
+        return None
     tgz = dest / "package.tgz"
     try:
+        # nosemgrep  # https URL built by this script, never file://
         urllib.request.urlretrieve(url, tgz)  # noqa: S310 - registry URL from npm
         return tgz
     except Exception as exc:  # noqa: BLE001

@@ -48,8 +48,11 @@ def now():
 
 
 def download(url, target, limit):
+    if not url.startswith("https://"):  # fixed upstream URLs only; never file:// or plain http
+        raise ValueError(f"https 주소만 내려받습니다: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Rules-Installer"})
     digest, size = hashlib.sha256(), 0
+    # nosemgrep  # https URL built by this script, never file://
     with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as out:
         modified = response.headers.get("Last-Modified", "")
         while chunk := response.read(1024 * 1024):

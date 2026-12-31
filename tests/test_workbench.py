@@ -81,7 +81,7 @@ class Fixture(BaseHTTPRequestHandler):
             return self.send(200, 'const support = "helpdesk@example.test";')
         if self.path == "/ai-page" or getattr(self.server, "ai_site", False):
             if self.path == "/ai-page":
-                return self.send(200, 'const key = "sk-proj-synthetic0123456789abcdef"; chat([{role: "system", content: "x"}])')
+                return self.send(200, 'const key = "sk-proj-synthetic0123456789abcdef"; chat([{role: "system", content: "x"}])')  # gitleaks:allow (synthetic key the scanner must find)
             if self.path == "/v1/models":
                 return self.send(200, {"data": [{"id": "open-model"}]})
             if self.path == "/mcp":

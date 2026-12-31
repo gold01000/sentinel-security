@@ -34,6 +34,7 @@ MANIFEST = {"npm": "package.json", "pip": "requirements.txt", "rubygems": "Gemfi
 def http_status(url: str, timeout: int = 15) -> int:
     req = urllib.request.Request(url, headers={"User-Agent": "depconf-agent/1.0"})
     try:
+        # nosemgrep  # https URL built by this script, never file://
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.getcode()
     except urllib.error.HTTPError as exc:

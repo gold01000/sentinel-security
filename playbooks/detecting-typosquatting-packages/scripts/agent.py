@@ -105,6 +105,7 @@ def load_corpus(path):
 
 def http_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": "typosquat-screen/1.0"})
+    # nosemgrep  # https URL built by this script, never file://
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

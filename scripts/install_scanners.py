@@ -14,7 +14,10 @@ SPECS = {"gitleaks": ("gitleaks/gitleaks", "8.30.1"), "trivy": ("aquasecurity/tr
 
 
 def download(url, limit=160 * 1024 * 1024):
+    if not url.startswith("https://"):  # GitHub release URLs only; never file:// or plain http
+        raise ValueError(f"https 주소만 내려받습니다: {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Scanner-Installer"})
+    # nosemgrep  # https URL built by this script, never file://
     with urllib.request.urlopen(request, timeout=120) as response:
         data = response.read(limit + 1)
     if len(data) > limit:

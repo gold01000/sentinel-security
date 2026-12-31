@@ -57,7 +57,7 @@ Enumerate all available API endpoints and understand the API surface.
 
 ```bash
 # If OpenAPI/Swagger spec is available, download it
-curl -s "https://api.target.example.com/swagger.json" | jq '.paths | keys[]'
+curl -s "https://api.target.example.com/swagger.json" | jq '.paths | keys[]'  # gitleaks:allow (example host, no credential)
 curl -s "https://api.target.example.com/v2/api-docs" | jq '.paths | keys[]'
 curl -s "https://api.target.example.com/openapi.yaml"
 
@@ -97,8 +97,7 @@ curl -s -H "Authorization: $TOKEN_A" \
   "https://api.target.example.com/api/v1/users/101/orders" | jq .
 
 # Try accessing User B's resources with User A's token
-curl -s -H "Authorization: $TOKEN_A" \
-  "https://api.target.example.com/api/v1/users/102/orders" | jq .
+curl -s -H "Authorization: $TOKEN_A" "https://api.target.example.com/api/v1/users/102/orders" | jq .  # gitleaks:allow (placeholder variable)
 
 # Fuzz object IDs with Burp Intruder or ffuf
 ffuf -u "https://api.target.example.com/api/v1/orders/FUZZ" \
